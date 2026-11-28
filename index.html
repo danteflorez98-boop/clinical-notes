@@ -41,6 +41,10 @@
   .row { display:flex; gap:12px; align-items:end; }
   .row > * { flex:1; }
   ol.sources { padding-left: 20px; font-size: 14px; }
+  .mic { margin-top:8px; display:flex; align-items:center; gap:10px; }
+  .mic button { padding:8px 14px; }
+  .mic button.rec { background:#a33; }
+  .mic .status { font-size:13px; color:var(--muted); }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -68,6 +72,7 @@
       <textarea id="transcript" placeholder="Paste the Heidi transcript"></textarea>
       <label for="dictation">Extra dictation or context (optional)</label>
       <textarea id="dictation"></textarea>
+      <div class="mic" data-for="dictation"></div>
       <div class="row">
         <div>
           <label for="model">Model</label>
@@ -136,7 +141,7 @@
   // ---- Rendering ----
   const SECTION_TITLES = { questions: "Questions", models: "Models to confirm", assumptions: "Assumptions" };
   const SECTION_HINTS = {
-    questions: "Answer by number. Tap the keyboard mic to dictate.",
+    questions: "Answer by number. Tap Record to dictate; the words are added to the box for you to check.",
     models: "Confirm or correct each by number (M1, M2…), in your own words.",
     assumptions: "Leave blank or type AAC if all are correct; otherwise correct by number.",
   };
@@ -153,11 +158,13 @@
         const wrap = document.createElement("div");
         wrap.innerHTML = `<h2>${SECTION_TITLES[key]}</h2><div class="card rendered">${toHtml(text)}</div>
           <textarea class="answer" placeholder="${key === "assumptions" ? "AAC" : "Your answers"}"></textarea>
+          <div class="mic"></div>
           <div class="hint">${SECTION_HINTS[key]}</div>`;
         box.appendChild(wrap);
         const ta = wrap.querySelector("textarea");
         ta.value = run.answers[key] ?? "";
         ta.addEventListener("input", () => { run.answers[key] = ta.value; save(); });
+        attachMic(wrap.querySelector(".mic"), ta, text);
       }
     }
 
@@ -171,6 +178,48 @@
     }
     $("meta").textContent = run.metas.join("\n");
   }
+
+  // ---- Mic buttons: record on the phone, transcribe through the function, append to the box ----
+  let activeRec = null; // only one recording at a time
+  function attachMic(holder, textarea, context = "") {
+    holder.innerHTML = `<button type="button">Record</button><span class="status"></span>`;
+    const btn = holder.querySelector("button"), status = holder.querySelector(".status");
+    let rec = null, chunks = [], t0 = 0, tick = null;
+    btn.addEventListener("click", async () => {
+      if (rec) { rec.stop(); return; }
+      if (activeRec) { status.textContent = "Stop the other recording first."; return; }
+      let stream;
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+      catch { status.textContent = "Microphone not allowed. Check Settings → Safari → Microphone."; return; }
+      const type = ["audio/mp4", "audio/webm", ""].find((t) => !t || MediaRecorder.isTypeSupported(t));
+      rec = new MediaRecorder(stream, type ? { mimeType: type } : undefined); activeRec = rec; chunks = [];
+      rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+      rec.onstop = async () => {
+        clearInterval(tick); stream.getTracks().forEach((t) => t.stop());
+        const mime = rec.mimeType || "audio/mp4"; rec = null; activeRec = null;
+        btn.textContent = "Record"; btn.classList.remove("rec"); btn.disabled = true; status.textContent = "Transcribing…";
+        try {
+          const ext = mime.includes("webm") ? "webm" : "m4a";
+          const fd = new FormData();
+          fd.append("audio", new File([new Blob(chunks, { type: mime })], `answer.${ext}`, { type: mime }));
+          fd.append("context", context);
+          const { data, error } = await sb.functions.invoke("clinical_notes", { body: fd });
+          if (error) { let m = error.message; try { m = (await error.context.json()).error ?? m; } catch {} throw new Error(m); }
+          const add = (data.text || "").trim();
+          if (add) {
+            textarea.value = textarea.value.trim() ? `${textarea.value.trim()}\n${add}` : add;
+            textarea.dispatchEvent(new Event("input"));
+          }
+          status.textContent = add ? "Added. Check it, edit if needed." : "Nothing heard.";
+        } catch (e) { status.textContent = `Transcription failed: ${e.message}`; }
+        finally { btn.disabled = false; }
+      };
+      rec.start(); t0 = Date.now();
+      btn.textContent = "Stop"; btn.classList.add("rec"); status.textContent = "Recording… 0s";
+      tick = setInterval(() => { status.textContent = `Recording… ${Math.round((Date.now() - t0) / 1000)}s`; }, 1000);
+    });
+  }
+  attachMic(document.querySelector('.mic[data-for="dictation"]'), $("dictation"));
 
   // ---- Auth ----
   async function show() {

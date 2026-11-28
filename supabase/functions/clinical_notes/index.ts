@@ -1,6 +1,8 @@
 // clinical_notes — the Clinical Notes Edge Function.
 // Logic lives in README.md ("Logic"). Code follows it; if they disagree, the README wins.
 //
+// v0.4 (29 Nov 2026): note-only replies (suggestions and critique move to a later review step); one shared
+//   contract so step 2 reuses step 1's cache (spec + transcript); "transcribe" action for the mic buttons.
 // v0.3 (29 Nov 2026): step 2 (note call); questions reply split into sections.
 // v0.2 (28 Nov 2026): locked to Dante's account; JWT checked in code (verify_jwt off at the gateway).
 // v0.1 (28 Nov 2026): step 1 — transcript + spec -> questions (or the note, when nothing needs asking).
@@ -8,7 +10,8 @@
 // POST { action: "questions", transcript, dictation?, model? }
 //   -> { kind, sections? | note+suggestions, exchange, spec_version, model, usage, cost_usd, truncated }
 // POST { action: "note", exchange, answers: { questions?, models?, assumptions? }, model? }
-//   -> { kind: "note", note, suggestions, sources, exchange, spec_version, model, usage, cost_usd, truncated }
+//   -> { kind: "note", note, exchange, spec_version, model, usage, cost_usd, truncated }
+// POST multipart { audio, context? } (the mic buttons) -> { text }
 //
 // Privacy: the transcript is held in memory for the request only. Nothing is written to the database
 // in these steps, and request bodies are never logged.
@@ -18,6 +21,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 const MODELS: Record<string, string> = { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5" };
 const DEFAULT_MODEL = "opus";
 const MAX_TOKENS = 8000;
+// Kept for the review step (not built yet).
 const SEARCH_TOOL = { type: "web_search_20250305", name: "web_search", max_uses: 5 };
 const MAX_CONTINUES = 3;
 
@@ -28,20 +32,17 @@ const PRICES: Record<string, { in: number; out: number; cacheWrite: number; cach
 };
 const SEARCH_PRICE = 0.01; // per search
 
-// App contracts. Not a paraphrase of the spec — they only tell the model how the app reads its reply.
-const CONTRACT_QUESTIONS = `This runs inside the Clinical Notes app, not a chat. Each run is one transcript with fresh context.
+// The app contract — one for both steps, so step 2 reuses step 1's cache. Not a paraphrase of the spec:
+// it only tells the model how the app reads its replies, and that the suggestions come later.
+const APP_CONTRACT = `This runs inside the Clinical Notes app, not a chat. Each run is one transcript with fresh context.
 
-Begin your reply with a single line that says QUESTIONS or NOTE, then a blank line, then the reply exactly as the spec describes:
+When Dante sends a transcript, begin your reply with a single line that says QUESTIONS or NOTE, then a blank line, then the reply as the spec describes:
 - QUESTIONS when you are outputting the question block. Put each part of the block under its own heading line, exactly "## Questions", "## Models to confirm" and "## Assumptions", in that order, leaving out any part that is empty. Dante answers each part in its own box.
-- NOTE when you are outputting the note directly, followed by Claude's suggestions after the separator the spec gives.
+- NOTE when you are outputting the note directly.
 
-Never put anything before that first line.`;
+When Dante sends his answers, begin your reply with a single line that says NOTE, then a blank line, then the note.
 
-const CONTRACT_NOTE = `This runs inside the Clinical Notes app, not a chat. Dante has answered the question block; write the note now.
-
-Begin your reply with a single line that says NOTE, then a blank line, then the note and Claude's suggestions exactly as the spec describes. Never put anything before that line.
-
-The Reasoning Matrix positions, where relevant, are given in Dante's message; you cannot query or write to the Matrix from here (logging happens after the run closes). Use the web search tool to search the evidence before any verdict on a client explanation, as the spec requires. Critique the weakest model in full and list the rest by short name: the app cannot take a follow-up reply yet.`;
+In this app a NOTE reply is the Cliniko note only. Leave out Claude's suggestions and the client-explanations critique: they are produced in a separate review step after the run closes. Never put anything before the first line.`;
 
 const cors = {
   "Access-Control-Allow-Origin": "https://danteflorez98-boop.github.io",
@@ -78,7 +79,8 @@ async function latestSpec(db: any) {
   return data as { version: string; spec_text: string };
 }
 
-async function matrixPositions(db: any): Promise<string> {
+// Used by the review step (not built yet).
+export async function matrixPositions(db: any): Promise<string> {
   const { data, error } = await db
     .from("reasoning_positions")
     .select("id, statement, status, confidence, evidence_support")
@@ -97,10 +99,12 @@ function firstUserMessage(transcript: string, dictation?: string) {
 }
 
 // One API call, continuing paused turns. Returns all text joined, usage summed, sources cited, last stop reason.
-async function callClaude(model: string, spec: string, contract: string, messages: any[], tools?: any[]) {
+// The first message (the transcript) carries a cache breakpoint, so step 2 reads spec + transcript from cache.
+async function callClaude(model: string, spec: string, messages: any[], tools?: any[]) {
   const key = Deno.env.get("CLINICAL_NOTES_ANTHROPIC_KEY");
   if (!key) throw new Error("No CLINICAL_NOTES_ANTHROPIC_KEY");
-  const convo = [...messages];
+  const convo = messages.map((m, i) =>
+    i === 0 ? { role: m.role, content: [{ type: "text", text: m.content, cache_control: { type: "ephemeral" } }] } : m);
   const usage = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, web_search_requests: 0 };
   const texts: string[] = [];
   const sources = new Map<string, string>();
@@ -114,7 +118,7 @@ async function callClaude(model: string, spec: string, contract: string, message
         max_tokens: MAX_TOKENS,
         system: [
           { type: "text", text: spec, cache_control: { type: "ephemeral" } },
-          { type: "text", text: contract },
+          { type: "text", text: APP_CONTRACT },
         ],
         messages: convo,
         ...(tools ? { tools } : {}),
@@ -140,6 +144,31 @@ async function callClaude(model: string, spec: string, contract: string, message
   const text = texts.join("").trim();
   if (!text) throw new Error(`Empty reply (stop: ${stop})`);
   return { text, usage, stop, sources: [...sources].map(([url, title]) => ({ title, url })) };
+}
+
+// Mic answers: OpenAI transcription (same model as the Journal), with keyword hints from the shared
+// vocabulary table, a fixed clinical list, and the words of the section being answered.
+const TRANSCRIBE_MODEL = "gpt-transcribe";
+const CLINICAL_WORDS = ["DTM", "TrPT", "DN", "LTRs", "AAC", "QL", "PSIS", "ASIS", "ITB", "TFL", "SCM", "glute med", "glute min",
+  "piriformis", "infraspinatus", "supraspinatus", "multifidi", "erector spinae", "obliques", "scalenes", "levator scapulae",
+  "rhomboids", "trapezius", "gastrocnemius", "soleus", "tibialis anterior", "IASTM", "active release", "PR", "AR"];
+async function transcribe(db: any, audio: File, context: string) {
+  const key = Deno.env.get("OPENAI_API_KEY");
+  if (!key) throw new Error("Transcription isn't set up (no OPENAI_API_KEY)");
+  const { data: vocab } = await db.from("vocabulary").select("word");
+  const fromContext = [...new Set((context.match(/[A-Za-z][A-Za-z-]{3,}/g) ?? []).map((w) => w.toLowerCase()))]
+    .filter((w) => !/^(what|that|this|with|from|were|have|which|meant|recorded|session|left|right|side|only|there|their|they|then|than|your|into|when|does|done)$/.test(w))
+    .slice(0, 80);
+  const words = [...(vocab ?? []).map((v: any) => String(v.word)), ...CLINICAL_WORDS, ...fromContext];
+  const form = new FormData();
+  form.append("file", audio, audio.name && /\.[a-z0-9]+$/i.test(audio.name) ? audio.name : "answer.m4a");
+  form.append("model", TRANSCRIBE_MODEL);
+  for (const w of words) if (w && !/[<>\r\n]/.test(w)) form.append("keywords[]", w);
+  const res = await fetch("https://api.openai.com/v1/audio/transcriptions", { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(data?.error?.message ?? `Transcription HTTP ${res.status}`);
+  if (typeof data?.text !== "string") throw new Error("No text in the transcription reply");
+  return data.text.trim() as string;
 }
 
 function cost(model: string, u: any): number {
@@ -203,7 +232,7 @@ function validExchange(x: any): x is { role: string; content: string }[] {
     x.every((m) => (m?.role === "user" || m?.role === "assistant") && typeof m.content === "string");
 }
 
-function answersMessage(a: any, positions: string) {
+function answersMessage(a: any) {
   const part = (label: string, v: unknown, fallback = "") => {
     const s = String(v ?? "").trim() || fallback;
     return s ? `${label}:\n${s}` : "";
@@ -213,9 +242,7 @@ function answersMessage(a: any, positions: string) {
     part("Models to confirm", a?.models),
     part("Assumptions", a?.assumptions, "AAC"),
   ].filter(Boolean);
-  let msg = blocks.join("\n\n");
-  if (positions) msg += `\n\nReasoning Matrix positions (not superseded), for comparing the client explanations:\n${positions}`;
-  return msg;
+  return blocks.join("\n\n");
 }
 
 Deno.serve(async (req) => {
@@ -224,6 +251,18 @@ Deno.serve(async (req) => {
 
   const db = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
   if (!(await authorised(req, db))) return json({ error: "Not signed in" }, 401);
+
+  if ((req.headers.get("content-type") ?? "").includes("multipart/form-data")) {
+    try {
+      const form = await req.formData();
+      const audio = form.get("audio");
+      if (!(audio instanceof File) || !audio.size) return json({ error: "No audio" }, 400);
+      return json({ text: await transcribe(db, audio, String(form.get("context") ?? "")) });
+    } catch (e) {
+      console.error("clinical_notes transcribe error:", (e as Error).message);
+      return json({ error: (e as Error).message }, 500);
+    }
+  }
 
   let body: any;
   try { body = await req.json(); } catch { return json({ error: "Body must be JSON" }, 400); }
@@ -235,7 +274,7 @@ Deno.serve(async (req) => {
       if (!transcript.trim()) return json({ error: "No transcript" }, 400);
       const spec = await latestSpec(db);
       const messages = [{ role: "user", content: firstUserMessage(transcript, body.dictation) }];
-      const r = await callClaude(model, spec.spec_text, CONTRACT_QUESTIONS, messages);
+      const r = await callClaude(model, spec.spec_text, messages);
       return json({
         ...readQuestionsReply(r.text),
         exchange: [...messages, { role: "assistant", content: r.text }],
@@ -246,15 +285,11 @@ Deno.serve(async (req) => {
 
     if (body.action === "note") {
       if (!validExchange(body.exchange)) return json({ error: "Missing or malformed exchange" }, 400);
-      const exchange = body.exchange;
-      const lastReply = exchange[exchange.length - 1].content;
-      const hasModels = !!String(body.answers?.models ?? "").trim() || /^##\s+Models to confirm/im.test(lastReply);
-      const [spec, positions] = await Promise.all([latestSpec(db), hasModels ? matrixPositions(db) : Promise.resolve("")]);
-      const messages = [...exchange, { role: "user", content: answersMessage(body.answers, positions) }];
-      const r = await callClaude(model, spec.spec_text, CONTRACT_NOTE, messages, [SEARCH_TOOL]);
+      const spec = await latestSpec(db);
+      const messages = [...body.exchange, { role: "user", content: answersMessage(body.answers) }];
+      const r = await callClaude(model, spec.spec_text, messages);
       return json({
         ...readNoteReply(r.text),
-        sources: r.sources,
         exchange: [...messages, { role: "assistant", content: r.text }],
         spec_version: spec.version, model, usage: r.usage, cost_usd: cost(model, r.usage),
         truncated: r.stop === "max_tokens",
