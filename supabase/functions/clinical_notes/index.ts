@@ -1,35 +1,47 @@
 // clinical_notes — the Clinical Notes Edge Function.
 // Logic lives in README.md ("Logic"). Code follows it; if they disagree, the README wins.
 //
+// v0.3 (29 Nov 2026): step 2 (note call); questions reply split into sections.
 // v0.2 (28 Nov 2026): locked to Dante's account; JWT checked in code (verify_jwt off at the gateway).
-// v0.1 (28 Nov 2026): step 1 only — transcript + spec -> questions (or the note, when nothing needs asking).
+// v0.1 (28 Nov 2026): step 1 — transcript + spec -> questions (or the note, when nothing needs asking).
 //
-// POST JSON { action: "questions", transcript, dictation?, model?: "opus" | "sonnet" }
-//   -> { kind: "questions" | "note", text, note?, suggestions?, exchange, spec_version, model, usage, cost_usd, truncated }
+// POST { action: "questions", transcript, dictation?, model? }
+//   -> { kind, sections? | note+suggestions, exchange, spec_version, model, usage, cost_usd, truncated }
+// POST { action: "note", exchange, answers: { questions?, models?, assumptions? }, model? }
+//   -> { kind: "note", note, suggestions, sources, exchange, spec_version, model, usage, cost_usd, truncated }
 //
 // Privacy: the transcript is held in memory for the request only. Nothing is written to the database
-// in this step, and request bodies are never logged.
+// in these steps, and request bodies are never logged.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const MODELS: Record<string, string> = { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5" };
 const DEFAULT_MODEL = "opus";
 const MAX_TOKENS = 8000;
+const SEARCH_TOOL = { type: "web_search_20250305", name: "web_search", max_uses: 5 };
+const MAX_CONTINUES = 3;
 
 // USD per million tokens. Opus 5.5: published rates. Sonnet 5.5: input/output published; cache rates assumed at the usual ratios.
 const PRICES: Record<string, { in: number; out: number; cacheWrite: number; cacheRead: number }> = {
   "claude-opus-5-5": { in: 4, out: 20, cacheWrite: 5, cacheRead: 0.2 },
   "claude-sonnet-5-5": { in: 2, out: 10, cacheWrite: 2.5, cacheRead: 0.2 },
 };
+const SEARCH_PRICE = 0.01; // per search
 
-// The app contract. Not a paraphrase of the spec — it only tells the model how the app reads its reply.
-const APP_CONTRACT = `This runs inside the Clinical Notes app, not a chat. Each run is one transcript with fresh context.
+// App contracts. Not a paraphrase of the spec — they only tell the model how the app reads its reply.
+const CONTRACT_QUESTIONS = `This runs inside the Clinical Notes app, not a chat. Each run is one transcript with fresh context.
 
 Begin your reply with a single line that says QUESTIONS or NOTE, then a blank line, then the reply exactly as the spec describes:
-- QUESTIONS when you are outputting the question block (questions, then Models to confirm, then assumptions — or Models to confirm alone).
+- QUESTIONS when you are outputting the question block. Put each part of the block under its own heading line, exactly "## Questions", "## Models to confirm" and "## Assumptions", in that order, leaving out any part that is empty. Dante answers each part in its own box.
 - NOTE when you are outputting the note directly, followed by Claude's suggestions after the separator the spec gives.
 
 Never put anything before that first line.`;
+
+const CONTRACT_NOTE = `This runs inside the Clinical Notes app, not a chat. Dante has answered the question block; write the note now.
+
+Begin your reply with a single line that says NOTE, then a blank line, then the note and Claude's suggestions exactly as the spec describes. Never put anything before that line.
+
+The Reasoning Matrix positions, where relevant, are given in Dante's message; you cannot query or write to the Matrix from here (logging happens after the run closes). Use the web search tool to search the evidence before any verdict on a client explanation, as the spec requires. Critique the weakest model in full and list the rest by short name: the app cannot take a follow-up reply yet.`;
 
 const cors = {
   "Access-Control-Allow-Origin": "https://danteflorez98-boop.github.io",
@@ -66,56 +78,144 @@ async function latestSpec(db: any) {
   return data as { version: string; spec_text: string };
 }
 
+async function matrixPositions(db: any): Promise<string> {
+  const { data, error } = await db
+    .from("reasoning_positions")
+    .select("id, statement, status, confidence, evidence_support")
+    .is("succeeded_by", null)
+    .order("created_on", { ascending: true });
+  if (error) throw new Error("Couldn't load the Reasoning Matrix positions");
+  return (data ?? [])
+    .map((p: any) => `- [${p.id}] ${p.statement} (status: ${p.status ?? "?"}; confidence ${p.confidence ?? "?"}; evidence support ${p.evidence_support ?? "?"})`)
+    .join("\n");
+}
+
 function firstUserMessage(transcript: string, dictation?: string) {
   let msg = `Transcript:\n\n${transcript.trim()}`;
   if (dictation?.trim()) msg += `\n\nExtra dictation or context:\n\n${dictation.trim()}`;
   return msg;
 }
 
-async function callClaude(model: string, spec: string, messages: any[]) {
+// One API call, continuing paused turns. Returns all text joined, usage summed, sources cited, last stop reason.
+async function callClaude(model: string, spec: string, contract: string, messages: any[], tools?: any[]) {
   const key = Deno.env.get("CLINICAL_NOTES_ANTHROPIC_KEY");
   if (!key) throw new Error("No CLINICAL_NOTES_ANTHROPIC_KEY");
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-    body: JSON.stringify({
-      model,
-      max_tokens: MAX_TOKENS,
-      system: [
-        { type: "text", text: spec, cache_control: { type: "ephemeral" } },
-        { type: "text", text: APP_CONTRACT },
-      ],
-      messages,
-    }),
-  });
-  const data = await res.json().catch(() => null);
-  if (!res.ok) throw new Error(data?.error?.message ?? `Anthropic HTTP ${res.status}`);
-  const text = (data?.content ?? []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("").trim();
-  if (!text) throw new Error(`Empty reply (stop: ${data?.stop_reason})`);
-  return { text, usage: data.usage ?? {}, stop: data.stop_reason as string };
+  const convo = [...messages];
+  const usage = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, web_search_requests: 0 };
+  const texts: string[] = [];
+  const sources = new Map<string, string>();
+  let stop = "";
+  for (let i = 0; i <= MAX_CONTINUES; i++) {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+      body: JSON.stringify({
+        model,
+        max_tokens: MAX_TOKENS,
+        system: [
+          { type: "text", text: spec, cache_control: { type: "ephemeral" } },
+          { type: "text", text: contract },
+        ],
+        messages: convo,
+        ...(tools ? { tools } : {}),
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(data?.error?.message ?? `Anthropic HTTP ${res.status}`);
+    const u = data.usage ?? {};
+    usage.input_tokens += u.input_tokens ?? 0;
+    usage.output_tokens += u.output_tokens ?? 0;
+    usage.cache_creation_input_tokens += u.cache_creation_input_tokens ?? 0;
+    usage.cache_read_input_tokens += u.cache_read_input_tokens ?? 0;
+    usage.web_search_requests += u.server_tool_use?.web_search_requests ?? 0;
+    for (const c of data.content ?? []) {
+      if (c.type !== "text") continue;
+      texts.push(c.text);
+      for (const cit of c.citations ?? []) if (cit.url) sources.set(cit.url, cit.title ?? cit.url);
+    }
+    stop = data.stop_reason;
+    if (stop !== "pause_turn") break;
+    convo.push({ role: "assistant", content: data.content });
+  }
+  const text = texts.join("").trim();
+  if (!text) throw new Error(`Empty reply (stop: ${stop})`);
+  return { text, usage, stop, sources: [...sources].map(([url, title]) => ({ title, url })) };
 }
 
 function cost(model: string, u: any): number {
   const p = PRICES[model];
   if (!p) return 0;
   const usd =
-    ((u.input_tokens ?? 0) * p.in +
-      (u.output_tokens ?? 0) * p.out +
-      (u.cache_creation_input_tokens ?? 0) * p.cacheWrite +
-      (u.cache_read_input_tokens ?? 0) * p.cacheRead) / 1e6;
+    (u.input_tokens * p.in + u.output_tokens * p.out + u.cache_creation_input_tokens * p.cacheWrite + u.cache_read_input_tokens * p.cacheRead) / 1e6 +
+    (u.web_search_requests ?? 0) * SEARCH_PRICE;
   return Math.round(usd * 10000) / 10000;
 }
 
-// Reads the reply: the QUESTIONS/NOTE line, then (for a note) the split at the suggestions separator.
-function readReply(raw: string) {
-  const m = raw.match(/^\s*(QUESTIONS|NOTE)\s*\n/);
-  const kind = m ? (m[1].toLowerCase() as "questions" | "note") : (/\*\*Treatment Summary\*\*/.test(raw) ? "note" : "questions");
-  const text = m ? raw.slice(m[0].length).trim() : raw.trim();
-  if (kind === "questions") return { kind, text, tagged: !!m };
+function splitNote(text: string) {
   const split = text.search(/\n\s*-{3,}\s*\n\s*\*\*Claude['’]s suggestions\*\*/i);
   const note = (split >= 0 ? text.slice(0, split) : text).trim();
   const suggestions = split >= 0 ? text.slice(split).replace(/^\s*-{3,}\s*/, "").trim() : "";
-  return { kind, text, note, suggestions, tagged: !!m };
+  return { note, suggestions };
+}
+
+// Splits a question block at its "## ..." headings. No headings -> everything is questions.
+function splitSections(text: string): Record<string, string> {
+  const keys: Record<string, string> = { questions: "questions", "models to confirm": "models", assumptions: "assumptions" };
+  const parts = text.split(/^##\s+(Questions|Models to confirm|Assumptions)\s*$/im);
+  if (parts.length < 3) return { questions: text.trim() };
+  const out: Record<string, string> = {};
+  const lead = parts[0].trim();
+  for (let i = 1; i < parts.length; i += 2) {
+    const k = keys[parts[i].toLowerCase()];
+    const body = parts[i + 1]?.trim() ?? "";
+    if (body) out[k] = out[k] ? `${out[k]}\n\n${body}` : body;
+  }
+  if (lead) out.questions = out.questions ? `${lead}\n\n${out.questions}` : lead;
+  return out;
+}
+
+// Step 1 reply: QUESTIONS/NOTE line, then sections or note + suggestions.
+function readQuestionsReply(raw: string) {
+  const m = raw.match(/^\s*(QUESTIONS|NOTE)\s*\n/);
+  const kind = m ? (m[1].toLowerCase() as "questions" | "note") : (/\*\*Treatment Summary\*\*/.test(raw) ? "note" : "questions");
+  const text = m ? raw.slice(m[0].length).trim() : raw.trim();
+  if (kind === "questions") return { kind, text, sections: splitSections(text), tagged: !!m };
+  return { kind, text, ...splitNote(text), tagged: !!m };
+}
+
+// Step 2 reply: drop anything before the NOTE line (e.g. words before a search), then split.
+// Text blocks are joined without separators (citations split sentences), so the NOTE line may follow
+// preamble on the same line. Fallback: start at the first Treatment Summary heading.
+function readNoteReply(raw: string) {
+  const m = raw.match(/(?:^|[^A-Za-z])NOTE[ \t]*\n/);
+  let text = raw;
+  if (m && m.index !== undefined) text = raw.slice(m.index + m[0].length);
+  else {
+    const t = raw.indexOf("**Treatment Summary**");
+    if (t > 0) text = raw.slice(t);
+  }
+  text = text.trim();
+  return { kind: "note" as const, text, ...splitNote(text), tagged: !!m };
+}
+
+function validExchange(x: any): x is { role: string; content: string }[] {
+  return Array.isArray(x) && x.length >= 2 && x.length <= 20 &&
+    x.every((m) => (m?.role === "user" || m?.role === "assistant") && typeof m.content === "string");
+}
+
+function answersMessage(a: any, positions: string) {
+  const part = (label: string, v: unknown, fallback = "") => {
+    const s = String(v ?? "").trim() || fallback;
+    return s ? `${label}:\n${s}` : "";
+  };
+  const blocks = [
+    part("Answers to the questions", a?.questions),
+    part("Models to confirm", a?.models),
+    part("Assumptions", a?.assumptions, "AAC"),
+  ].filter(Boolean);
+  let msg = blocks.join("\n\n");
+  if (positions) msg += `\n\nReasoning Matrix positions (not superseded), for comparing the client explanations:\n${positions}`;
+  return msg;
 }
 
 Deno.serve(async (req) => {
@@ -127,26 +227,40 @@ Deno.serve(async (req) => {
 
   let body: any;
   try { body = await req.json(); } catch { return json({ error: "Body must be JSON" }, 400); }
+  const model = MODELS[body.model ?? DEFAULT_MODEL] ?? MODELS[DEFAULT_MODEL];
 
   try {
     if (body.action === "questions") {
       const transcript = String(body.transcript ?? "");
       if (!transcript.trim()) return json({ error: "No transcript" }, 400);
-      const model = MODELS[body.model ?? DEFAULT_MODEL] ?? MODELS[DEFAULT_MODEL];
       const spec = await latestSpec(db);
       const messages = [{ role: "user", content: firstUserMessage(transcript, body.dictation) }];
-      const r = await callClaude(model, spec.spec_text, messages);
-      const reply = readReply(r.text);
+      const r = await callClaude(model, spec.spec_text, CONTRACT_QUESTIONS, messages);
       return json({
-        ...reply,
+        ...readQuestionsReply(r.text),
         exchange: [...messages, { role: "assistant", content: r.text }],
-        spec_version: spec.version,
-        model,
-        usage: r.usage,
-        cost_usd: cost(model, r.usage),
+        spec_version: spec.version, model, usage: r.usage, cost_usd: cost(model, r.usage),
         truncated: r.stop === "max_tokens",
       });
     }
+
+    if (body.action === "note") {
+      if (!validExchange(body.exchange)) return json({ error: "Missing or malformed exchange" }, 400);
+      const exchange = body.exchange;
+      const lastReply = exchange[exchange.length - 1].content;
+      const hasModels = !!String(body.answers?.models ?? "").trim() || /^##\s+Models to confirm/im.test(lastReply);
+      const [spec, positions] = await Promise.all([latestSpec(db), hasModels ? matrixPositions(db) : Promise.resolve("")]);
+      const messages = [...exchange, { role: "user", content: answersMessage(body.answers, positions) }];
+      const r = await callClaude(model, spec.spec_text, CONTRACT_NOTE, messages, [SEARCH_TOOL]);
+      return json({
+        ...readNoteReply(r.text),
+        sources: r.sources,
+        exchange: [...messages, { role: "assistant", content: r.text }],
+        spec_version: spec.version, model, usage: r.usage, cost_usd: cost(model, r.usage),
+        truncated: r.stop === "max_tokens",
+      });
+    }
+
     return json({ error: `Unknown action: ${body.action}` }, 400);
   } catch (e) {
     console.error("clinical_notes error:", (e as Error).message); // message only — never the body

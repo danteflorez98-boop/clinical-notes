@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
 <title>Clinical Notes</title>
 <link rel="manifest" href="manifest.webmanifest">
@@ -12,29 +12,44 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="theme-color" content="#2f5d50">
 <style>
-  :root { --bg:#f6f5f2; --ink:#1d1d1b; --muted:#6b6a66; --line:#d9d7d1; --accent:#2f5d50; }
+  :root { --bg:#f6f5f2; --ink:#1d1d1b; --muted:#6b6a66; --line:#d9d7d1; --accent:#2f5d50; --card:#fff; }
   * { box-sizing: border-box; }
-  body { margin:0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
-  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
-  h1 { font-size: 20px; margin: 0 0 16px; display:flex; justify-content:space-between; align-items:center; }
+  body { margin:0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink);
+         padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  main { max-width: 860px; margin: 0 auto; padding: 16px 16px 64px; }
+  header { display:flex; justify-content:space-between; align-items:center; margin-bottom: 8px; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 16px; margin: 24px 0 8px; }
   label { display:block; font-size:13px; color:var(--muted); margin:16px 0 4px; }
-  input, textarea, select { width:100%; font:inherit; padding:10px; border:1px solid var(--line); border-radius:8px; background:#fff; }
-  textarea { min-height: 120px; resize: vertical; }
-  #transcript { min-height: 260px; }
-  button { font:inherit; padding:10px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; cursor:pointer; margin-top:16px; }
-  button.quiet { background:none; color:var(--muted); padding:4px 8px; margin:0; font-size:13px; }
+  input, textarea, select { width:100%; font:inherit; padding:10px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--ink); }
+  textarea { min-height: 110px; resize: vertical; }
+  #transcript { min-height: 240px; }
+  button { font:inherit; padding:10px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; cursor:pointer; }
+  button.quiet { background:none; color:var(--muted); padding:4px 8px; font-size:14px; }
+  button.line { background:none; color:var(--accent); border:1px solid var(--accent); }
   button:disabled { opacity:.5; cursor:wait; }
-  .out { white-space: pre-wrap; background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px; margin-top:8px; }
-  .meta { font-size:13px; color:var(--muted); margin-top:8px; }
-  .err { color:#a33; margin-top:12px; }
+  .actions { display:flex; gap:12px; flex-wrap:wrap; margin-top:16px; }
+  .card { white-space: pre-wrap; background:var(--card); border:1px solid var(--line); border-radius:8px; padding:14px 16px; }
+  .rendered { white-space: normal; }
+  .rendered p { margin: 0 0 10px; }
+  .rendered p:last-child { margin-bottom: 0; }
+  .answer { margin-top:8px; }
+  .meta { font-size:13px; color:var(--muted); margin-top:16px; white-space: pre-wrap; }
+  .err { color:#a33; margin-top:12px; white-space: pre-wrap; }
+  .hint { font-size:13px; color:var(--muted); margin-top:6px; }
+  .working { color:var(--muted); margin-top:16px; }
   .row { display:flex; gap:12px; align-items:end; }
   .row > * { flex:1; }
+  ol.sources { padding-left: 20px; font-size: 14px; }
   [hidden] { display:none !important; }
 </style>
 </head>
 <body>
 <main>
-  <h1>Clinical Notes <button id="signout" class="quiet" hidden>Sign out</button></h1>
+  <header>
+    <h1>Clinical Notes</h1>
+    <button id="signout" class="quiet" hidden>Sign out</button>
+  </header>
 
   <!-- Sign in -->
   <form id="login" hidden>
@@ -42,34 +57,51 @@
     <input id="email" type="email" autocomplete="username" required>
     <label for="password">Password</label>
     <input id="password" type="password" autocomplete="current-password" required>
-    <button type="submit">Sign in</button>
+    <div class="actions"><button type="submit">Sign in</button></div>
     <div id="loginErr" class="err"></div>
   </form>
 
-  <!-- Step 1: transcript -> questions (bare test page) -->
   <section id="app" hidden>
-    <label for="transcript">Transcript</label>
-    <textarea id="transcript" placeholder="Paste the Heidi transcript"></textarea>
-    <label for="dictation">Extra dictation or context (optional)</label>
-    <textarea id="dictation"></textarea>
-    <div class="row">
-      <div>
-        <label for="model">Model</label>
-        <select id="model"><option value="opus">Opus 5.5</option><option value="sonnet">Sonnet 5.5</option></select>
+    <!-- View 1: paste -->
+    <div id="vPaste">
+      <label for="transcript">Transcript</label>
+      <textarea id="transcript" placeholder="Paste the Heidi transcript"></textarea>
+      <label for="dictation">Extra dictation or context (optional)</label>
+      <textarea id="dictation"></textarea>
+      <div class="row">
+        <div>
+          <label for="model">Model</label>
+          <select id="model"><option value="opus">Opus 5.5</option><option value="sonnet">Sonnet 5.5</option></select>
+        </div>
+        <div><button id="getQuestions">Get questions</button></div>
       </div>
-      <div><button id="go">Get questions</button></div>
     </div>
-    <div id="err" class="err"></div>
 
-    <div id="result" hidden>
-      <label id="resultLabel"></label>
-      <div id="resultText" class="out"></div>
-      <div id="suggestionsWrap" hidden>
-        <label>Claude's suggestions</label>
-        <div id="suggestions" class="out"></div>
-      </div>
-      <div id="meta" class="meta"></div>
+    <!-- View 2: questions, one section per part, each with its own answer box -->
+    <div id="vQuestions" hidden>
+      <div id="sections"></div>
+      <div class="actions"><button id="submitAnswers">Submit answers</button><button id="startOver" class="line">Start over</button></div>
     </div>
+
+    <!-- View 3: note -->
+    <div id="vNote" hidden>
+      <h2>Note</h2>
+      <div id="note" class="card rendered"></div>
+      <div class="actions"><button id="copyNote">Copy note</button></div>
+      <div id="suggestionsWrap" hidden>
+        <h2>Claude's suggestions</h2>
+        <div id="suggestions" class="card rendered"></div>
+      </div>
+      <div id="sourcesWrap" hidden>
+        <h2>Sources</h2>
+        <ol id="sources" class="sources"></ol>
+      </div>
+      <div class="actions"><button id="closeRun" class="line">Close run</button></div>
+    </div>
+
+    <div id="working" class="working" hidden></div>
+    <div id="err" class="err"></div>
+    <div id="meta" class="meta"></div>
   </section>
 </main>
 
@@ -83,53 +115,152 @@
   const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
   const $ = (id) => document.getElementById(id);
 
+  // ---- The open run, kept on this phone until it's closed (so an iOS reload doesn't lose it) ----
+  const RUN_KEY = "clinical_notes_run";
+  const blankRun = () => ({ view: "paste", transcript: "", dictation: "", model: "opus", exchange: null,
+                            sections: null, answers: {}, result: null, metas: [] });
+  let run = load();
+  function load() { try { return { ...blankRun(), ...JSON.parse(localStorage.getItem(RUN_KEY) || "{}") }; } catch { return blankRun(); } }
+  function save() { try { localStorage.setItem(RUN_KEY, JSON.stringify(run)); } catch {} }
+
+  // ---- Light markdown for display and rich copy: **bold**, paragraphs, links ----
+  const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  function inline(s) {
+    return esc(s)
+      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  }
+  const toHtml = (md) => md.split(/\n\s*\n/).map((p) => `<p>${inline(p.trim()).replace(/\n/g, "<br>")}</p>`).join("");
+  const toPlain = (md) => md.replace(/\*\*(.+?)\*\*/g, "$1");
+
+  // ---- Rendering ----
+  const SECTION_TITLES = { questions: "Questions", models: "Models to confirm", assumptions: "Assumptions" };
+  const SECTION_HINTS = {
+    questions: "Answer by number. Tap the keyboard mic to dictate.",
+    models: "Confirm or correct each by number (M1, M2…), in your own words.",
+    assumptions: "Leave blank or type AAC if all are correct; otherwise correct by number.",
+  };
+  function render() {
+    $("vPaste").hidden = run.view !== "paste";
+    $("vQuestions").hidden = run.view !== "questions";
+    $("vNote").hidden = run.view !== "note";
+    $("transcript").value = run.transcript; $("dictation").value = run.dictation; $("model").value = run.model;
+
+    if (run.view === "questions" && run.sections) {
+      const box = $("sections"); box.innerHTML = "";
+      for (const key of ["questions", "models", "assumptions"]) {
+        const text = run.sections[key]; if (!text) continue;
+        const wrap = document.createElement("div");
+        wrap.innerHTML = `<h2>${SECTION_TITLES[key]}</h2><div class="card rendered">${toHtml(text)}</div>
+          <textarea class="answer" placeholder="${key === "assumptions" ? "AAC" : "Your answers"}"></textarea>
+          <div class="hint">${SECTION_HINTS[key]}</div>`;
+        box.appendChild(wrap);
+        const ta = wrap.querySelector("textarea");
+        ta.value = run.answers[key] ?? "";
+        ta.addEventListener("input", () => { run.answers[key] = ta.value; save(); });
+      }
+    }
+
+    if (run.view === "note" && run.result) {
+      $("note").innerHTML = toHtml(run.result.note || "");
+      $("suggestionsWrap").hidden = !run.result.suggestions;
+      $("suggestions").innerHTML = toHtml((run.result.suggestions || "").replace(/^\*\*Claude['’]s suggestions\*\*[^\n]*\n*/i, ""));
+      const src = run.result.sources || [];
+      $("sourcesWrap").hidden = !src.length;
+      $("sources").innerHTML = src.map((s) => `<li><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a></li>`).join("");
+    }
+    $("meta").textContent = run.metas.join("\n");
+  }
+
+  // ---- Auth ----
   async function show() {
     const { data: { session } } = await sb.auth.getSession();
-    $("login").hidden = !!session;
-    $("app").hidden = !session;
-    $("signout").hidden = !session;
+    $("login").hidden = !!session; $("app").hidden = !session; $("signout").hidden = !session;
+    if (session) render();
   }
   sb.auth.onAuthStateChange(show);
   show();
-
   $("login").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    $("loginErr").textContent = "";
+    e.preventDefault(); $("loginErr").textContent = "";
     const { error } = await sb.auth.signInWithPassword({ email: $("email").value, password: $("password").value });
     if (error) $("loginErr").textContent = error.message;
   });
   $("signout").addEventListener("click", () => sb.auth.signOut());
 
-  $("go").addEventListener("click", async () => {
-    $("err").textContent = "";
-    const transcript = $("transcript").value;
-    if (!transcript.trim()) { $("err").textContent = "Paste a transcript first."; return; }
-    $("go").disabled = true; $("go").textContent = "Working…";
+  // Keep the paste view's fields in the saved run as they're typed.
+  for (const id of ["transcript", "dictation", "model"]) $(id).addEventListener("input", () => { run[id] = $(id).value; save(); });
+
+  // ---- Calling the function ----
+  async function call(body, label) {
+    $("err").textContent = ""; $("working").hidden = false;
     const t0 = Date.now();
+    $("working").textContent = `${label}…`;
+    const tick = setInterval(() => { $("working").textContent = `${label}… ${Math.round((Date.now() - t0) / 1000)}s`; }, 1000);
     try {
-      const { data, error } = await sb.functions.invoke("clinical_notes", {
-        body: { action: "questions", transcript, dictation: $("dictation").value, model: $("model").value },
-      });
+      const { data, error } = await sb.functions.invoke("clinical_notes", { body });
       if (error) {
         let msg = error.message;
         try { msg = (await error.context.json()).error ?? msg; } catch {}
         throw new Error(msg);
       }
-      $("result").hidden = false;
-      $("resultLabel").textContent = data.kind === "note" ? "Note (straight out — no questions needed)" : "Questions";
-      $("resultText").textContent = data.kind === "note" ? data.note : data.text;
-      $("suggestionsWrap").hidden = !(data.kind === "note" && data.suggestions);
-      $("suggestions").textContent = data.suggestions ?? "";
       const u = data.usage ?? {};
-      $("meta").textContent =
-        `${data.model} · spec v${data.spec_version} · ${((Date.now() - t0) / 1000).toFixed(0)}s · ` +
-        `in ${u.input_tokens ?? 0} / cache read ${u.cache_read_input_tokens ?? 0} / cache write ${u.cache_creation_input_tokens ?? 0} / out ${u.output_tokens ?? 0} · ` +
-        `US$${data.cost_usd}` + (data.truncated ? " · CUT OFF at the token limit" : "") + (data.tagged ? "" : " · reply had no QUESTIONS/NOTE line");
-    } catch (e) {
-      $("err").textContent = e.message;
+      run.metas.push(`${body.action}: ${data.model} · spec v${data.spec_version} · ${Math.round((Date.now() - t0) / 1000)}s · ` +
+        `in ${u.input_tokens ?? 0} / cache read ${u.cache_read_input_tokens ?? 0} / cache write ${u.cache_creation_input_tokens ?? 0} / out ${u.output_tokens ?? 0}` +
+        (u.web_search_requests ? ` / searches ${u.web_search_requests}` : "") + ` · US$${data.cost_usd}` +
+        (data.truncated ? " · CUT OFF at the token limit" : "") + (data.tagged ? "" : " · reply wasn't tagged as expected"));
+      return data;
     } finally {
-      $("go").disabled = false; $("go").textContent = "Get questions";
+      clearInterval(tick); $("working").hidden = true;
     }
+  }
+
+  function showNote(data) {
+    run.result = { note: data.note, suggestions: data.suggestions, sources: data.sources ?? [] };
+    run.exchange = data.exchange; run.view = "note"; save(); render(); window.scrollTo(0, 0);
+  }
+
+  $("getQuestions").addEventListener("click", async () => {
+    if (!run.transcript.trim()) { $("err").textContent = "Paste a transcript first."; return; }
+    $("getQuestions").disabled = true;
+    try {
+      const data = await call({ action: "questions", transcript: run.transcript, dictation: run.dictation, model: run.model }, "Reading the transcript");
+      run.exchange = data.exchange;
+      if (data.kind === "note") showNote(data);
+      else { run.sections = data.sections; run.answers = {}; run.view = "questions"; save(); render(); window.scrollTo(0, 0); }
+    } catch (e) { $("err").textContent = e.message; render(); }
+    finally { $("getQuestions").disabled = false; }
+  });
+
+  $("submitAnswers").addEventListener("click", async () => {
+    $("submitAnswers").disabled = true;
+    try {
+      const data = await call({ action: "note", exchange: run.exchange, answers: run.answers, model: run.model }, "Writing the note");
+      showNote(data);
+    } catch (e) { $("err").textContent = e.message; render(); }
+    finally { $("submitAnswers").disabled = false; }
+  });
+
+  // Copies the note as rich text (bold kept) with a plain-text fallback.
+  $("copyNote").addEventListener("click", async () => {
+    const md = run.result?.note || "";
+    try {
+      await navigator.clipboard.write([new ClipboardItem({
+        "text/html": new Blob([toHtml(md)], { type: "text/html" }),
+        "text/plain": new Blob([toPlain(md)], { type: "text/plain" }),
+      })]);
+    } catch {
+      await navigator.clipboard.writeText(toPlain(md));
+    }
+    $("copyNote").textContent = "Copied"; setTimeout(() => ($("copyNote").textContent = "Copy note"), 1500);
+  });
+
+  // Closing clears the run from this phone. (The Supabase writes join this at build step 7.)
+  function clearRun() { localStorage.removeItem(RUN_KEY); run = blankRun(); $("err").textContent = ""; render(); window.scrollTo(0, 0); }
+  $("closeRun").addEventListener("click", () => {
+    if (confirm("Close this run? Make sure the note is in Cliniko — the run is cleared from this phone.")) clearRun();
+  });
+  $("startOver").addEventListener("click", () => {
+    if (confirm("Start over? This run's questions and answers are cleared from this phone.")) clearRun();
   });
 </script>
 </body>
