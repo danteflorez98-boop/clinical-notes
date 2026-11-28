@@ -1,6 +1,7 @@
 // clinical_notes — the Clinical Notes Edge Function.
 // Logic lives in README.md ("Logic"). Code follows it; if they disagree, the README wins.
 //
+// v0.2 (28 Nov 2026): locked to Dante's account; JWT checked in code (verify_jwt off at the gateway).
 // v0.1 (28 Nov 2026): step 1 only — transcript + spec -> questions (or the note, when nothing needs asking).
 //
 // POST JSON { action: "questions", transcript, dictation?, model?: "opus" | "sonnet" }
@@ -38,12 +39,19 @@ const cors = {
 const json = (obj: unknown, status = 200) =>
   new Response(JSON.stringify(obj), { status, headers: { ...cors, "Content-Type": "application/json; charset=utf-8" } });
 
-// Signed-in Supabase Auth user only. (Lock to Dante's own user id once login exists.)
+// Signed-in Supabase Auth user, and only Dante's account. His email is kept as a SHA-256 hash so it isn't
+// published in this public repo; anyone else who signs in gets "Not signed in".
+const OWNER_EMAIL_SHA256 = "c9108959f4a81b4b54fe5d8ddfd4d6678f6b6c474448bd86d1eee91b1740dd54";
+async function sha256(text: string) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text.trim().toLowerCase()));
+  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 async function authorised(req: Request, db: any): Promise<boolean> {
   const jwt = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
   if (!jwt) return false;
   const { data, error } = await db.auth.getUser(jwt);
-  return !error && !!data?.user;
+  if (error || !data?.user?.email) return false;
+  return (await sha256(data.user.email)) === OWNER_EMAIL_SHA256;
 }
 
 async function latestSpec(db: any) {

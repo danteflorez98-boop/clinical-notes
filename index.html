@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Clinical Notes</title>
+<style>
+  :root { --bg:#f6f5f2; --ink:#1d1d1b; --muted:#6b6a66; --line:#d9d7d1; --accent:#2f5d50; }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 20px; margin: 0 0 16px; display:flex; justify-content:space-between; align-items:center; }
+  label { display:block; font-size:13px; color:var(--muted); margin:16px 0 4px; }
+  input, textarea, select { width:100%; font:inherit; padding:10px; border:1px solid var(--line); border-radius:8px; background:#fff; }
+  textarea { min-height: 120px; resize: vertical; }
+  #transcript { min-height: 260px; }
+  button { font:inherit; padding:10px 16px; border:0; border-radius:8px; background:var(--accent); color:#fff; cursor:pointer; margin-top:16px; }
+  button.quiet { background:none; color:var(--muted); padding:4px 8px; margin:0; font-size:13px; }
+  button:disabled { opacity:.5; cursor:wait; }
+  .out { white-space: pre-wrap; background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px; margin-top:8px; }
+  .meta { font-size:13px; color:var(--muted); margin-top:8px; }
+  .err { color:#a33; margin-top:12px; }
+  .row { display:flex; gap:12px; align-items:end; }
+  .row > * { flex:1; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Clinical Notes <button id="signout" class="quiet" hidden>Sign out</button></h1>
+
+  <!-- Sign in -->
+  <form id="login" hidden>
+    <label for="email">Email</label>
+    <input id="email" type="email" autocomplete="username" required>
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="current-password" required>
+    <button type="submit">Sign in</button>
+    <div id="loginErr" class="err"></div>
+  </form>
+
+  <!-- Step 1: transcript -> questions (bare test page) -->
+  <section id="app" hidden>
+    <label for="transcript">Transcript</label>
+    <textarea id="transcript" placeholder="Paste the Heidi transcript"></textarea>
+    <label for="dictation">Extra dictation or context (optional)</label>
+    <textarea id="dictation"></textarea>
+    <div class="row">
+      <div>
+        <label for="model">Model</label>
+        <select id="model"><option value="opus">Opus 5.5</option><option value="sonnet">Sonnet 5.5</option></select>
+      </div>
+      <div><button id="go">Get questions</button></div>
+    </div>
+    <div id="err" class="err"></div>
+
+    <div id="result" hidden>
+      <label id="resultLabel"></label>
+      <div id="resultText" class="out"></div>
+      <div id="suggestionsWrap" hidden>
+        <label>Claude's suggestions</label>
+        <div id="suggestions" class="out"></div>
+      </div>
+      <div id="meta" class="meta"></div>
+    </div>
+  </section>
+</main>
+
+<script type="module">
+  import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
+
+  // Public values only: the project URL and its publishable key. Every table has row-level security with no
+  // public policies, and the function only answers Dante's account, so the page holds nothing.
+  const SUPABASE_URL = "https://lzgfhiwdxqtbbgnvnarm.supabase.co";
+  const SUPABASE_KEY = "sb_publishable_hJyodYjeKfEJ1-8pcZTkZA_vgy3PJmS";
+  const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
+  const $ = (id) => document.getElementById(id);
+
+  async function show() {
+    const { data: { session } } = await sb.auth.getSession();
+    $("login").hidden = !!session;
+    $("app").hidden = !session;
+    $("signout").hidden = !session;
+  }
+  sb.auth.onAuthStateChange(show);
+  show();
+
+  $("login").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("loginErr").textContent = "";
+    const { error } = await sb.auth.signInWithPassword({ email: $("email").value, password: $("password").value });
+    if (error) $("loginErr").textContent = error.message;
+  });
+  $("signout").addEventListener("click", () => sb.auth.signOut());
+
+  $("go").addEventListener("click", async () => {
+    $("err").textContent = "";
+    const transcript = $("transcript").value;
+    if (!transcript.trim()) { $("err").textContent = "Paste a transcript first."; return; }
+    $("go").disabled = true; $("go").textContent = "Working…";
+    const t0 = Date.now();
+    try {
+      const { data, error } = await sb.functions.invoke("clinical_notes", {
+        body: { action: "questions", transcript, dictation: $("dictation").value, model: $("model").value },
+      });
+      if (error) {
+        let msg = error.message;
+        try { msg = (await error.context.json()).error ?? msg; } catch {}
+        throw new Error(msg);
+      }
+      $("result").hidden = false;
+      $("resultLabel").textContent = data.kind === "note" ? "Note (straight out — no questions needed)" : "Questions";
+      $("resultText").textContent = data.kind === "note" ? data.note : data.text;
+      $("suggestionsWrap").hidden = !(data.kind === "note" && data.suggestions);
+      $("suggestions").textContent = data.suggestions ?? "";
+      const u = data.usage ?? {};
+      $("meta").textContent =
+        `${data.model} · spec v${data.spec_version} · ${((Date.now() - t0) / 1000).toFixed(0)}s · ` +
+        `in ${u.input_tokens ?? 0} / cache read ${u.cache_read_input_tokens ?? 0} / cache write ${u.cache_creation_input_tokens ?? 0} / out ${u.output_tokens ?? 0} · ` +
+        `US$${data.cost_usd}` + (data.truncated ? " · CUT OFF at the token limit" : "") + (data.tagged ? "" : " · reply had no QUESTIONS/NOTE line");
+    } catch (e) {
+      $("err").textContent = e.message;
+    } finally {
+      $("go").disabled = false; $("go").textContent = "Get questions";
+    }
+  });
+</script>
+</body>
+</html>

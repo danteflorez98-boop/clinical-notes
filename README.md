@@ -10,7 +10,7 @@ This README holds the **logic** for each piece, written before the code. If the 
 1. **Questions call** — transcript + spec → question block, or the note directly. *(deployed 28 Nov; untested until login and a bare page exist)*
 2. **Note call** — answers → note + suggestions; Reasoning Matrix positions loaded; web search for model critiques.
 3. **Corrections call** — "change X" → revised note.
-4. **Login + bare page** — Supabase Auth, signups off, function locked to Dante's user; one paste box → questions, so step 1 can be tested on a real transcript.
+4. **Login + bare page** — sign in, one paste box → questions, so step 1 can be tested on a real transcript. *(built 28 Nov; waiting on the account and Pages switch)*
 5. **The full page** — tabs (about five), paste box, answer box, note copy box, suggestions panel, model toggle. Test the Cliniko paste here.
 6. **Dictation** — mic buttons for answers and corrections (OpenAI transcription, same as the Journal).
 7. **Close-tab writes** — `notes`, `development_points`, `reasoning_entries`, "Read:" tasks.
@@ -20,13 +20,13 @@ This README holds the **logic** for each piece, written before the code. If the 
 
 - `supabase/functions/clinical_notes/index.ts` — the Edge Function (one function, an `action` per step)
 - `supabase/migrations/` — SQL applied to project `lzgfhiwdxqtbbgnvnarm`
-- the page (not built yet) — GitHub Pages from this repo; holds nothing, everything sits behind login
+- `index.html` — the page, served by GitHub Pages from this repo; holds nothing, everything sits behind login. Currently the bare test version (step 4).
 
 ## Logic
 
 ### Shared
 
-- **Auth.** Every request carries a signed-in Supabase user's token; nothing else gets in. (A test door for Claude was considered and dropped 28 Nov, so testing runs through the page once login exists.)
+- **Auth.** Email + password sign-in through Supabase Auth (password, not a magic link, because Supabase's built-in email only sends to addresses on the Supabase team). The function checks the signed-in user's token itself and only answers Dante's account: his email is compared as a SHA-256 hash, so the address isn't published in this public repo. Every table has row-level security with no public policies, so the page's publishable key reads nothing. (A test door for Claude was considered and dropped 28 Nov; testing runs through the page.)
 - **Spec.** Each call loads the newest `specs` row where `spec_name` = 'Clinical Notes'. Spec edits take effect on the next call, no redeploy.
 - **Prompt shape.** System prompt = the spec, whole and unparaphrased, marked for caching; then a short app contract saying how the app reads the reply. The contract adds no clinical rules.
 - **Models.** `opus` → `claude-opus-5-5` (default), `sonnet` → `claude-sonnet-5-5`.
