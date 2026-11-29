@@ -45,11 +45,13 @@
   .mic button { padding:8px 14px; }
   .mic button.rec { background:#a33; }
   .mic .status { font-size:13px; color:var(--muted); }
+  .update { background:var(--accent); color:#fff; padding:10px 14px; border-radius:8px; margin-bottom:12px; cursor:pointer; }
   [hidden] { display:none !important; }
 </style>
 </head>
 <body>
 <main>
+  <div id="update" class="update" hidden>A newer version is ready. Tap to update (your run is kept).</div>
   <header>
     <h1>Clinical Notes</h1>
     <button id="signout" class="quiet" hidden>Sign out</button>
@@ -119,6 +121,18 @@
   const SUPABASE_KEY = "sb_publishable_hJyodYjeKfEJ1-8pcZTkZA_vgy3PJmS";
   const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
   const $ = (id) => document.getElementById(id);
+
+  // ---- Updates: a Home Screen app can sit on an old copy for days, so check on open and on return ----
+  const PAGE_VERSION = "0.5"; // keep in step with version.txt
+  async function checkVersion() {
+    try {
+      const v = (await (await fetch(`./version.txt?t=${Date.now()}`, { cache: "no-store" })).text()).trim();
+      $("update").hidden = !v || v === PAGE_VERSION;
+    } catch {}
+  }
+  $("update").addEventListener("click", () => location.reload());
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) checkVersion(); });
+  checkVersion();
 
   // ---- The open run, kept on this phone until it's closed (so an iOS reload doesn't lose it) ----
   const RUN_KEY = "clinical_notes_run";
