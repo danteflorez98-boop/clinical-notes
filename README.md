@@ -74,6 +74,18 @@ Problem: iOS freezes a Home Screen web app when Dante switches away, which drops
 
 Parked for later (Dante, 29 Nov): a progress bar estimated from past run times. "About a minute per step" is enough for now.
 
+### Feedback — Dante's own process notes
+
+A Feedback button on every page (paste, questions, note) opens a box with its own Record button. Anything about how the app, the note or the flow works.
+
+Input: `{ action: "feedback", text }`
+
+1. Check auth. Reject empty text.
+2. Insert one `development_points` row: `point_type` = process, `raised_by` = dante, `point` = his words exactly. No session link (it's about the app, not the client), no Claude call.
+3. Return `{ saved: true }`. Saved straight away, so nothing waits on Close run.
+
+Process points (his and the review's) are read in the periodic Builds review, his first, and turned into proposed spec or app changes. The Recall app skips them.
+
 ### Mic — transcription
 
 Input: multipart `{ audio, context? }` (no `action` field; the content type marks it).

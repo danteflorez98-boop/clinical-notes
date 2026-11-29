@@ -54,7 +54,7 @@
   <div id="update" class="update" hidden>A newer version is ready. Tap to update (your run is kept).</div>
   <header>
     <h1>Clinical Notes</h1>
-    <button id="signout" class="quiet" hidden>Sign out</button>
+    <div><button id="fbOpen" class="quiet" hidden>Feedback</button><button id="signout" class="quiet" hidden>Sign out</button></div>
   </header>
 
   <!-- Sign in -->
@@ -66,6 +66,15 @@
     <div class="actions"><button type="submit">Sign in</button></div>
     <div id="loginErr" class="err"></div>
   </form>
+
+  <!-- Feedback: Dante's own notes on how the app, note or flow works. Saved straight away. -->
+  <div id="fbPanel" class="card" hidden style="white-space:normal;margin-bottom:12px">
+    <label for="fbText" style="margin-top:0">Feedback on the app, the note or the flow</label>
+    <textarea id="fbText" placeholder="What would make this faster or better?"></textarea>
+    <div class="mic" id="fbMic"></div>
+    <div class="actions"><button id="fbSave">Save feedback</button><button id="fbCancel" class="line">Close</button></div>
+    <div id="fbStatus" class="hint"></div>
+  </div>
 
   <section id="app" hidden>
     <!-- View 1: paste -->
@@ -125,7 +134,7 @@
   const $ = (id) => document.getElementById(id);
 
   // ---- Updates: a Home Screen app can sit on an old copy for days, so check on open and on return ----
-  const PAGE_VERSION = "0.6"; // keep in step with version.txt
+  const PAGE_VERSION = "0.7"; // keep in step with version.txt
   async function checkVersion() {
     try {
       const v = (await (await fetch(`./version.txt?t=${Date.now()}`, { cache: "no-store" })).text()).trim();
@@ -243,10 +252,31 @@
   }
   attachMic(document.querySelector('.mic[data-for="dictation"]'), $("dictation"));
 
+  // ---- Feedback (process notes in Dante's words). The draft is kept on the phone until saved. ----
+  const FB_KEY = "clinical_notes_feedback_draft";
+  $("fbText").value = localStorage.getItem(FB_KEY) || "";
+  $("fbText").addEventListener("input", () => { try { localStorage.setItem(FB_KEY, $("fbText").value); } catch {} });
+  attachMic($("fbMic"), $("fbText"));
+  $("fbOpen").addEventListener("click", () => { $("fbPanel").hidden = !$("fbPanel").hidden; $("fbStatus").textContent = ""; if (!$("fbPanel").hidden) window.scrollTo(0, 0); });
+  $("fbCancel").addEventListener("click", () => { $("fbPanel").hidden = true; });
+  $("fbSave").addEventListener("click", async () => {
+    const text = $("fbText").value.trim();
+    if (!text) { $("fbStatus").textContent = "Nothing to save yet."; return; }
+    $("fbSave").disabled = true; $("fbStatus").textContent = "Saving…";
+    try {
+      await invoke({ action: "feedback", text });
+      $("fbText").value = ""; localStorage.removeItem(FB_KEY);
+      $("fbStatus").textContent = "Saved. Thanks.";
+      setTimeout(() => { $("fbPanel").hidden = true; }, 1200);
+    } catch (e) { $("fbStatus").textContent = `Couldn't save: ${e.message}. Your words are kept here.`; }
+    finally { $("fbSave").disabled = false; }
+  });
+
   // ---- Auth ----
   async function show() {
     const { data: { session } } = await sb.auth.getSession();
-    $("login").hidden = !!session; $("app").hidden = !session; $("signout").hidden = !session;
+    $("login").hidden = !!session; $("app").hidden = !session; $("signout").hidden = !session; $("fbOpen").hidden = !session;
+    if (!session) $("fbPanel").hidden = true;
     if (session) render();
   }
   sb.auth.onAuthStateChange(show);

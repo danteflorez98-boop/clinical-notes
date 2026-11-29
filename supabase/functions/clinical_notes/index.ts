@@ -1,6 +1,7 @@
 // clinical_notes — the Clinical Notes Edge Function.
 // Logic lives in README.md ("Logic"). Code follows it; if they disagree, the README wins.
 //
+// v0.6 (29 Nov 2026): "feedback" action — Dante's own process notes, saved verbatim to development_points.
 // v0.5 (29 Nov 2026): pickup — with a `job` in the body, a step replies at once and finishes in the background;
 //   the result is locked with the phone's one-off key and parked in `pickups` for "collect"/"drop".
 // v0.4 (29 Nov 2026): note-only replies (suggestions and critique move to a later review step); one shared
@@ -18,6 +19,7 @@
 //   reply without the transcript: questions -> `reply`; note -> `added` (answers message + reply).
 // POST { action: "collect", job_id } -> { status: working|ready|failed|missing, locked_result?, error?, age_s? }
 // POST { action: "drop", job_id } -> { dropped: true }
+// POST { action: "feedback", text } -> { saved: true } (a development_points row: process, raised_by dante)
 //
 // Privacy: the transcript is held in memory for the request only and never parked. The only database write in
 // these steps is a pickup: the reply locked with a key the phone holds (never stored or logged), deleted on
@@ -337,6 +339,14 @@ Deno.serve(async (req) => {
       if (!data) return json({ status: "missing" });
       return json({ status: data.status, locked_result: data.locked_result ?? undefined, error: data.error ?? undefined,
         age_s: Math.round((Date.now() - Date.parse(data.created_at)) / 1000) });
+    }
+
+    if (body.action === "feedback") {
+      const text = String(body.text ?? "").trim();
+      if (!text) return json({ error: "Nothing to save" }, 400);
+      const { error } = await db.from("development_points").insert({ point_type: "process", raised_by: "dante", point: text });
+      if (error) throw new Error("Couldn't save the feedback");
+      return json({ saved: true });
     }
 
     let step: ((db: any, model: string, body: any) => Promise<{ full: any; parked: any }>) | null = null;
