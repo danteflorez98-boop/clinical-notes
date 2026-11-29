@@ -134,7 +134,7 @@
   const $ = (id) => document.getElementById(id);
 
   // ---- Updates: a Home Screen app can sit on an old copy for days, so check on open and on return ----
-  const PAGE_VERSION = "0.7"; // keep in step with version.txt
+  const PAGE_VERSION = "0.8"; // keep in step with version.txt
   async function checkVersion() {
     try {
       const v = (await (await fetch(`./version.txt?t=${Date.now()}`, { cache: "no-store" })).text()).trim();
@@ -149,7 +149,7 @@
   const RUN_KEY = "clinical_notes_run";
   const blankRun = () => ({ view: "paste", transcript: "", dictation: "", model: "opus", exchange: null,
                             sections: null, answers: {}, result: null, metas: [],
-                            job: null, retry: null });
+                            job: null, retry: null, cost: 0 });
   let run = load();
   function load() { try { return { ...blankRun(), ...JSON.parse(localStorage.getItem(RUN_KEY) || "{}") }; } catch { return blankRun(); } }
   function save() { try { localStorage.setItem(RUN_KEY, JSON.stringify(run)); } catch {} }
@@ -380,6 +380,7 @@
   document.addEventListener("visibilitychange", () => { if (!document.hidden) collect(); });
 
   function addMeta(step, data, secs) {
+    run.cost = Math.round(((run.cost || 0) + (Number(data.cost_usd) || 0)) * 10000) / 10000;
     const u = data.usage ?? {};
     run.metas.push(`${step}: ${data.model} · spec v${data.spec_version} · ${secs}s · ` +
       `in ${u.input_tokens ?? 0} / cache read ${u.cache_read_input_tokens ?? 0} / cache write ${u.cache_creation_input_tokens ?? 0} / out ${u.output_tokens ?? 0}` +
@@ -388,7 +389,8 @@
   }
 
   function showNote(data) {
-    run.result = { note: data.note, suggestions: data.suggestions, sources: data.sources ?? [] };
+    run.result = { note: data.note, suggestions: data.suggestions, sources: data.sources ?? [],
+                   spec_version: data.spec_version, model: data.model };
     run.view = "note"; save(); render(); window.scrollTo(0, 0);
   }
 
@@ -417,8 +419,16 @@
   function clearRun() {
     if (run.job) invoke({ action: "drop", job_id: run.job.id }).catch(() => {});
     localStorage.removeItem(RUN_KEY); run = blankRun(); $("err").textContent = ""; render(); window.scrollTo(0, 0); }
-  $("closeRun").addEventListener("click", () => {
-    if (confirm("Close this run? Make sure the note is in Cliniko — the run is cleared from this phone.")) clearRun();
+  // Close run = the note is in Cliniko. Save it to Supabase first; only then clear the run from the phone.
+  $("closeRun").addEventListener("click", async () => {
+    if (!confirm("Close this run? Make sure the note is in Cliniko. The note is saved and the run is cleared from this phone.")) return;
+    $("closeRun").disabled = true; $("err").textContent = "";
+    try {
+      await invoke({ action: "close", note: run.result?.note || "", spec_version: run.result?.spec_version,
+                     model: run.result?.model, cost_usd: run.cost || null });
+      clearRun();
+    } catch (e) { $("err").textContent = `Couldn't save the note, so the run is kept: ${e.message}. Try Close run again.`; }
+    finally { $("closeRun").disabled = false; }
   });
   $("startOver").addEventListener("click", () => {
     if (confirm("Start over? This run's questions and answers are cleared from this phone.")) clearRun();

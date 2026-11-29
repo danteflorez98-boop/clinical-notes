@@ -1,6 +1,7 @@
 // clinical_notes — the Clinical Notes Edge Function.
 // Logic lives in README.md ("Logic"). Code follows it; if they disagree, the README wins.
 //
+// v0.7 (29 Nov 2026): "close" action — saves the finished note to `notes` when a run is closed.
 // v0.6 (29 Nov 2026): "feedback" action — Dante's own process notes, saved verbatim to development_points.
 // v0.5 (29 Nov 2026): pickup — with a `job` in the body, a step replies at once and finishes in the background;
 //   the result is locked with the phone's one-off key and parked in `pickups` for "collect"/"drop".
@@ -19,10 +20,11 @@
 //   reply without the transcript: questions -> `reply`; note -> `added` (answers message + reply).
 // POST { action: "collect", job_id } -> { status: working|ready|failed|missing, locked_result?, error?, age_s? }
 // POST { action: "drop", job_id } -> { dropped: true }
+// POST { action: "close", note, spec_version?, model?, cost_usd? } -> { note_id }
 // POST { action: "feedback", text } -> { saved: true } (a development_points row: process, raised_by dante)
 //
-// Privacy: the transcript is held in memory for the request only and never parked. The only database write in
-// these steps is a pickup: the reply locked with a key the phone holds (never stored or logged), deleted on
+// Privacy: the transcript is held in memory for the request only and never parked. Writes: the finished,
+// de-identified note at close; Dante's feedback; and in the steps, a pickup: the reply locked with a key the phone holds (never stored or logged), deleted on
 // collection or after 30 minutes. Request bodies are never logged.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
@@ -339,6 +341,20 @@ Deno.serve(async (req) => {
       if (!data) return json({ status: "missing" });
       return json({ status: data.status, locked_result: data.locked_result ?? undefined, error: data.error ?? undefined,
         age_s: Math.round((Date.now() - Date.parse(data.created_at)) / 1000) });
+    }
+
+    if (body.action === "close") {
+      const note = String(body.note ?? "").trim();
+      if (!note) return json({ error: "No note to save" }, 400);
+      const cost_usd = Number.isFinite(Number(body.cost_usd)) && body.cost_usd !== null ? Number(body.cost_usd) : null;
+      const { data, error } = await db.from("notes").insert({
+        note_text: note,
+        spec_version: body.spec_version ? String(body.spec_version) : null,
+        model: body.model ? String(body.model) : null,
+        cost_usd,
+      }).select("id").single();
+      if (error || !data) throw new Error("Couldn't save the note");
+      return json({ note_id: data.id });
     }
 
     if (body.action === "feedback") {

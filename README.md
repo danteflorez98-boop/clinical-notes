@@ -74,6 +74,18 @@ Problem: iOS freezes a Home Screen web app when Dante switches away, which drops
 
 Parked for later (Dante, 29 Nov): a progress bar estimated from past run times. "About a minute per step" is enough for now.
 
+### Close run — save the note
+
+Input: `{ action: "close", note, spec_version?, model?, cost_usd? }`
+
+1. Check auth. Reject an empty note.
+2. Insert one `notes` row: `note_text` = the note exactly as shown (the spec already de-identifies it), `spec_version` and `model` from the note step, `cost_usd` = questions + note steps together. `suggestions_text` and `corrections` stay empty for now (the review and the corrections call fill them later).
+3. Return `{ note_id }`.
+
+The page sends this when Dante confirms Close run. Only after it succeeds is the run cleared from the phone; if it fails, the run stays and the error shows, so a note is never lost. Start over (before a note exists) saves nothing.
+
+Next (not built): the background review starts from here, using the note id and the exchange the page sends at close.
+
 ### Feedback — Dante's own process notes
 
 A Feedback button on every page (paste, questions, note) opens a box with its own Record button. Anything about how the app, the note or the flow works.
