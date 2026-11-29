@@ -1,6 +1,8 @@
 // clinical_notes — the Clinical Notes Edge Function.
 // Logic lives in README.md ("Logic"). Code follows it; if they disagree, the README wins.
 //
+// v0.5 (29 Nov 2026): pickup — with a `job` in the body, a step replies at once and finishes in the background;
+//   the result is locked with the phone's one-off key and parked in `pickups` for "collect"/"drop".
 // v0.4 (29 Nov 2026): note-only replies (suggestions and critique move to a later review step); one shared
 //   contract so step 2 reuses step 1's cache (spec + transcript); "transcribe" action for the mic buttons.
 // v0.3 (29 Nov 2026): step 2 (note call); questions reply split into sections.
@@ -12,9 +14,14 @@
 // POST { action: "note", exchange, answers: { questions?, models?, assumptions? }, model? }
 //   -> { kind: "note", note, exchange, spec_version, model, usage, cost_usd, truncated }
 // POST multipart { audio, context? } (the mic buttons) -> { text }
+// Either step + job: { id, key } -> { job_id, status: "working" }; the parked result (locked) holds the parsed
+//   reply without the transcript: questions -> `reply`; note -> `added` (answers message + reply).
+// POST { action: "collect", job_id } -> { status: working|ready|failed|missing, locked_result?, error?, age_s? }
+// POST { action: "drop", job_id } -> { dropped: true }
 //
-// Privacy: the transcript is held in memory for the request only. Nothing is written to the database
-// in these steps, and request bodies are never logged.
+// Privacy: the transcript is held in memory for the request only and never parked. The only database write in
+// these steps is a pickup: the reply locked with a key the phone holds (never stored or logged), deleted on
+// collection or after 30 minutes. Request bodies are never logged.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -245,6 +252,56 @@ function answersMessage(a: any) {
   return blocks.join("\n\n");
 }
 
+// ---- Pickup: lock a finished reply with the phone's key and park it until collected ----
+declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void };
+const PICKUP_MAX_AGE_MS = 30 * 60 * 1000;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const b64 = (b: Uint8Array) => {
+  let s = "";
+  for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000));
+  return btoa(s);
+};
+const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+function validJob(j: any): j is { id: string; key: string } {
+  if (!j || typeof j.id !== "string" || !UUID.test(j.id) || typeof j.key !== "string") return false;
+  try { return unb64(j.key).length === 32; } catch { return false; }
+}
+async function lock(keyB64: string, obj: unknown): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", unb64(keyB64), "AES-GCM", false, ["encrypt"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(obj))));
+  return `${b64(iv)}.${b64(ct)}`;
+}
+const sweep = (db: any) => db.from("pickups").delete().lt("created_at", new Date(Date.now() - PICKUP_MAX_AGE_MS).toISOString());
+
+// Jobs running in this worker, so they can be marked failed if the worker is shut down mid-job.
+const activeJobs = new Set<string>();
+let shutdownDb: any = null;
+addEventListener("beforeunload", () => {
+  if (!shutdownDb || !activeJobs.size) return;
+  shutdownDb.from("pickups").update({ status: "failed", error: "Interrupted (the server stopped mid-step). Try again." })
+    .in("id", [...activeJobs]).eq("status", "working").then(() => {}, () => {});
+});
+
+// The two steps. Each returns the full reply (old, wait-and-reply pages) and what gets parked (no transcript).
+async function stepQuestions(db: any, model: string, body: any) {
+  const spec = await latestSpec(db);
+  const messages = [{ role: "user", content: firstUserMessage(String(body.transcript), body.dictation) }];
+  const r = await callClaude(model, spec.spec_text, messages);
+  const common = { ...readQuestionsReply(r.text), spec_version: spec.version, model, usage: r.usage,
+    cost_usd: cost(model, r.usage), truncated: r.stop === "max_tokens" };
+  return { full: { ...common, exchange: [...messages, { role: "assistant", content: r.text }] }, parked: { ...common, reply: r.text } };
+}
+async function stepNote(db: any, model: string, body: any) {
+  const spec = await latestSpec(db);
+  const added = [{ role: "user", content: answersMessage(body.answers) }];
+  const r = await callClaude(model, spec.spec_text, [...body.exchange, ...added]);
+  added.push({ role: "assistant", content: r.text });
+  const common = { ...readNoteReply(r.text), spec_version: spec.version, model, usage: r.usage,
+    cost_usd: cost(model, r.usage), truncated: r.stop === "max_tokens" };
+  return { full: { ...common, exchange: [...body.exchange, ...added] }, parked: { ...common, added } };
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: cors });
   if (req.method !== "POST") return json({ error: "POST only" }, 405);
@@ -269,31 +326,53 @@ Deno.serve(async (req) => {
   const model = MODELS[body.model ?? DEFAULT_MODEL] ?? MODELS[DEFAULT_MODEL];
 
   try {
-    if (body.action === "questions") {
-      const transcript = String(body.transcript ?? "");
-      if (!transcript.trim()) return json({ error: "No transcript" }, 400);
-      const spec = await latestSpec(db);
-      const messages = [{ role: "user", content: firstUserMessage(transcript, body.dictation) }];
-      const r = await callClaude(model, spec.spec_text, messages);
-      return json({
-        ...readQuestionsReply(r.text),
-        exchange: [...messages, { role: "assistant", content: r.text }],
-        spec_version: spec.version, model, usage: r.usage, cost_usd: cost(model, r.usage),
-        truncated: r.stop === "max_tokens",
-      });
+    if (body.action === "collect" || body.action === "drop") {
+      if (typeof body.job_id !== "string" || !UUID.test(body.job_id)) return json({ error: "Bad job_id" }, 400);
+      await sweep(db);
+      if (body.action === "drop") {
+        await db.from("pickups").delete().eq("id", body.job_id);
+        return json({ dropped: true });
+      }
+      const { data } = await db.from("pickups").select("status, locked_result, error, created_at").eq("id", body.job_id).maybeSingle();
+      if (!data) return json({ status: "missing" });
+      return json({ status: data.status, locked_result: data.locked_result ?? undefined, error: data.error ?? undefined,
+        age_s: Math.round((Date.now() - Date.parse(data.created_at)) / 1000) });
     }
 
-    if (body.action === "note") {
+    let step: ((db: any, model: string, body: any) => Promise<{ full: any; parked: any }>) | null = null;
+    if (body.action === "questions") {
+      if (!String(body.transcript ?? "").trim()) return json({ error: "No transcript" }, 400);
+      step = stepQuestions;
+    } else if (body.action === "note") {
       if (!validExchange(body.exchange)) return json({ error: "Missing or malformed exchange" }, 400);
-      const spec = await latestSpec(db);
-      const messages = [...body.exchange, { role: "user", content: answersMessage(body.answers) }];
-      const r = await callClaude(model, spec.spec_text, messages);
-      return json({
-        ...readNoteReply(r.text),
-        exchange: [...messages, { role: "assistant", content: r.text }],
-        spec_version: spec.version, model, usage: r.usage, cost_usd: cost(model, r.usage),
-        truncated: r.stop === "max_tokens",
-      });
+      step = stepNote;
+    }
+
+    if (step) {
+      // Old pages (no job): wait and reply, as before.
+      if (body.job === undefined) return json((await step(db, model, body)).full);
+
+      if (!validJob(body.job)) return json({ error: "Bad job" }, 400);
+      const { id, key } = body.job;
+      await sweep(db);
+      const { error: insErr } = await db.from("pickups").insert({ id, step: body.action });
+      // Same job sent twice (a reply lost on the way back): it's already running, so just say so.
+      if (insErr) return insErr.code === "23505" ? json({ job_id: id, status: "working" }) : json({ error: "Couldn't start the job" }, 500);
+
+      shutdownDb = db; activeJobs.add(id);
+      const work = (async () => {
+        try {
+          const { parked } = await step!(db, model, body);
+          await db.from("pickups").update({ status: "ready", locked_result: await lock(key, parked) }).eq("id", id);
+        } catch (e) {
+          console.error("clinical_notes job error:", (e as Error).message); // message only
+          await db.from("pickups").update({ status: "failed", error: (e as Error).message.slice(0, 300) }).eq("id", id);
+        } finally {
+          activeJobs.delete(id);
+        }
+      })();
+      EdgeRuntime.waitUntil(work);
+      return json({ job_id: id, status: "working" });
     }
 
     return json({ error: `Unknown action: ${body.action}` }, 400);

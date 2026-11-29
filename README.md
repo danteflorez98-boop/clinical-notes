@@ -30,7 +30,7 @@ This README holds the **logic** for each piece, written before the code. If the 
 - **Spec.** Each call loads the newest `specs` row where `spec_name` = 'Clinical Notes'. Spec edits take effect on the next call, no redeploy.
 - **Prompt shape.** System prompt = the spec, whole and unparaphrased, marked for caching; then one short app contract (the same for both steps) saying how the app reads the reply. The transcript message also carries a cache mark, so step 2 reads spec + transcript from cache. The contract adds no clinical rules, with one app decision: a NOTE reply is the Cliniko note only — Claude's suggestions and the model critique come from the review step after the run closes (Dante, 29 Nov: get the note out first, reflect later).
 - **Models.** `opus` → `claude-opus-5-5` (default), `sonnet` → `claude-sonnet-5-5`.
-- **Privacy.** The function holds the transcript in memory for the request only. The page keeps an open run (transcript included) in the phone's own storage so an iOS reload doesn't lose it; closing the run deletes it from the phone. The transcript never goes to Supabase. Nothing is written to the database until a run closes (step 7). Request bodies are never logged; errors log the message only.
+- **Privacy.** The function holds the transcript in memory for the request only. The page keeps an open run (transcript included) in the phone's own storage so an iOS reload doesn't lose it; closing the run deletes it from the phone. The transcript never goes to Supabase. Until a run closes (step 7), the only thing written is a step's finished reply, locked with a key only the phone holds and deleted when collected (see Pickup). Request bodies are never logged; errors log the message only.
 - **Cost.** Each response returns token use and an estimated `cost_usd` from a price table in the code (Opus 5.5: $4 in / $20 out / $5 cache write / $0.20 cache read per million tokens; web search $10 per 1,000 searches).
 
 ### Step 1 — questions
@@ -57,6 +57,22 @@ Input: `{ action: "note", exchange, answers: { questions?, models?, assumptions?
 4. No web search and no Reasoning Matrix here — those belong to the review step.
 5. Read the reply: drop anything before the `NOTE` line; if suggestions slip in anyway, they're split off at the spec's separator.
 6. Return `note`, the extended `exchange`, `spec_version`, `model`, `usage`, `cost_usd`, `truncated`.
+
+### Pickup — working while the app is in the background
+
+Problem: iOS freezes a Home Screen web app when Dante switches away, which drops the open request and fails the step. So the questions and note steps run as a job that the phone drops off and collects later (Dante, 29 Nov).
+
+1. **Drop off.** Before sending, the page makes a job number (random UUID) and a one-off 256-bit key, and saves both in the run on the phone. It sends the normal step body plus `job: { id, key }`.
+2. **Accept.** The function checks auth and the body, sweeps old pickups, inserts a `pickups` row (`id`, `step`, `status` = working) and replies straight away with `{ job_id, status: "working" }`. The work carries on as a background task (`EdgeRuntime.waitUntil`), so the phone can disconnect.
+3. **Work.** Same Claude call as before. The finished reply is locked with the key (AES-GCM, fresh 12-byte IV) and written to `locked_result`; status → ready. On error: status → failed, `error` = the message only (never clinical text). If the function is about to be shut down mid-job, it marks the job failed ("interrupted").
+4. **What's parked never holds the transcript.** The locked result carries the parsed reply and the new messages only: for questions, the reply text (the page rebuilds the transcript message itself, word for word as the function writes it, so the cache still matches); for the note, the answers message and the reply. The key is held in memory for the request only, never stored or logged, so the server can't open a parked result after the job ends.
+5. **Collect.** `{ action: "collect", job_id }` → `{ status, locked_result?, error?, age_s }`. The page asks on open, whenever the app comes back into view, and every 3 s while a job is pending and the app is open. On ready it unlocks the result with its key, saves it into the run, then sends `{ action: "drop", job_id }` to delete the row. A failed job is dropped too; the page shows the reason and a Try again button that sends the step again as a new job. Not found after 20 s, or still working after 4 min → treated as lost, with Try again.
+6. **Sweep.** Every call deletes pickups older than 30 minutes, so nothing uncollected lingers.
+7. **Old pages.** A body without `job` is answered the old way (wait and reply), so a copy of the page that hasn't updated yet still works.
+
+`pickups` table: `id` uuid (the job number, made by the phone), `step` (questions / note), `status` (working / ready / failed), `locked_result` (the scrambled reply), `error`, `created_at`. RLS on, no policies; only the function (service role) touches it.
+
+Parked for later (Dante, 29 Nov): a progress bar estimated from past run times. "About a minute per step" is enough for now.
 
 ### Mic — transcription
 
