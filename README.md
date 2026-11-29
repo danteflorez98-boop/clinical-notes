@@ -84,7 +84,20 @@ Input: `{ action: "close", note, spec_version?, model?, cost_usd? }`
 
 The page sends this when Dante confirms Close run. Only after it succeeds is the run cleared from the phone; if it fails, the run stays and the error shows, so a note is never lost. Start over (before a note exists) saves nothing.
 
-Next (not built): the background review starts from here, using the note id and the exchange the page sends at close.
+### Background review — how it runs (plumbing)
+
+Decided 30 Nov (Dante): the review runs from what the page sends at close, split into short pieces, and the function starts the pieces itself so the phone can close straight away.
+
+1. **What close sends.** Close now also sends `exchange`: the whole run (transcript message, question reply, answers message, note reply). The page already holds all of it.
+2. **Close saves first.** The note row is written exactly as before and `{ note_id }` comes back at once. A failed review never touches the saved note.
+3. **Fan out.** Once the note is saved, the function sends itself one `{ action: "review", piece, note_id, exchange }` call per piece, in the background (`EdgeRuntime.waitUntil`). Each call is its own function run with its own time limit (about 150 s on the free plan), so no single piece can run the whole review over the limit.
+4. **Auth for the self-calls.** Each self-call carries the same sign-in token that close came with, so the normal owner check applies and no new secret is needed. The pieces start within seconds, well inside the token's life.
+5. **Pieces.** One piece for testing gaps and process points, plus one piece per model in "Models to confirm" (evidence search + critique). What each piece asks and writes is set out below, written before it's coded.
+6. **What's kept.** The transcript passes through each piece's working memory only and is never written. Each piece writes its rows to `development_points` (`session_id` = the note id, `raised_by` = review). A failed piece logs its message only and writes nothing; the other pieces carry on. A failed piece can't be re-run later, because nothing it needs is kept (accepted, 30 Nov).
+
+### Background review — the pieces
+
+To be written next (not built).
 
 ### Feedback — Dante's own process notes
 
