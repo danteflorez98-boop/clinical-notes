@@ -97,7 +97,26 @@ Decided 30 Nov (Dante): the review runs from what the page sends at close, split
 
 ### Background review — the pieces
 
-To be written next (not built).
+The clinical rules come from the spec, not the code. Each piece sends the live spec (cached, as in the steps) plus a short **review contract** that names which spec sections the piece follows and how to return them as rows. Where the contract departs from the spec, that's listed here.
+
+**Departures from the spec (Dante, 30 Nov):**
+- No four-item cap. The cap exists so a block gets read; these rows go to Recall, which merges repeats. Every point that passes the spec's own test (it would have changed the reasoning) is written.
+- No read-back of what the critique is reacting to beyond `point`: every row states what he did or said plainly, then the fix, then why it mattered in this session.
+- Every model is critiqued, one piece each, instead of the weakest first and the rest one per reply.
+- Counting is Recall's job: a gap that recurs is a new row each session, and Recall groups rows by item, so the recurrence count comes for free.
+
+**Row shape** (every piece returns a JSON array of these): `point_type`, `region`, `structure`, `test_name`, `point` (what he did or said, plainly; a model in his confirmed words), `how_to` (the correct approach or better wording), `why_it_matters` (what it cost or risked in this session, from his own case), `position_id` (model pieces only). Rows that don't parse or use an unknown `point_type` are dropped, never guessed at.
+
+**Piece 1 — session review.** Follows the spec's Claude Suggestions rules (testing first, then the standing measure, instincts right and wrong, what was missed, what to consider next session), minus the client-explanations section. Point types: testing gap, test suggested, instinct right, instinct wrong, knowledge gap, and process for anything about the note, the questions or the flow (so it reaches the Builds review). Up to 3 web searches, only where a named test needs checking. Also writes a readable version of the rows to `notes.suggestions_text` for that note.
+
+**Piece 2 — one per model.** The function counts the `M1`, `M2`… lines in the Models to confirm section of the question reply and starts one piece per model, passing its number. Each piece:
+1. Reads Dante's answer for that model from the answers message. Confirmed or corrected → that answer is the model. No answer, or "not what I meant" with nothing in its place → the piece stops: nothing in his words, nothing logged.
+2. Reads the open Reasoning Matrix positions and picks the matching one, or none.
+3. Follows the spec's client-explanations rules: up to 5 web searches, each link judged (established / plausible but unproven / inference), the refined model, a one- or two-sentence client script.
+4. Writes one `development_points` row: `point_type` = model verdict, `point` = his model in his words, `how_to` = the refined model + client script, `why_it_matters` = the weakest link and what saying it that way risks, `position_id` = the match.
+5. Logs to the Reasoning Matrix as the spec says: matching position → two `reasoning_entries` (clinic observation: what he said in clinic, effect neutral; evidence check: the link verdicts with sources, effect supports or challenges). No match → a new `reasoning_positions` row in his wording, status open, then the same two entries under it. `happened_on` = the close date. No client names anywhere.
+
+Both pieces: `session_id` = the note id, `raised_by` = review. Model: the run's model (Opus by default).
 
 ### Feedback — Dante's own process notes
 
