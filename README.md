@@ -76,11 +76,12 @@ Parked for later (Dante, 29 Nov): a progress bar estimated from past run times. 
 
 ### Close run — save the note
 
-Input: `{ action: "close", note, spec_version?, model?, cost_usd? }`
+Input: `{ action: "close", note, exchange?, spec_version?, model?, cost_usd? }`
 
 1. Check auth. Reject an empty note.
 2. Insert one `notes` row: `note_text` = the note exactly as shown (the spec already de-identifies it), `spec_version` and `model` from the note step, `cost_usd` = questions + note steps together. `suggestions_text` and `corrections` stay empty for now (the review and the corrections call fill them later).
 3. Return `{ note_id }`.
+4. If `exchange` came with it, start the background review (below). Older pages that send no exchange just save the note.
 
 The page sends this when Dante confirms Close run. Only after it succeeds is the run cleared from the phone; if it fails, the run stays and the error shows, so a note is never lost. Start over (before a note exists) saves nothing.
 
@@ -107,7 +108,7 @@ The clinical rules come from the spec, not the code. Each piece sends the live s
 
 **Row shape** (every piece returns a JSON array of these): `point_type`, `region`, `structure`, `test_name`, `point` (what he did or said, plainly; a model in his confirmed words), `how_to` (the correct approach or better wording), `why_it_matters` (what it cost or risked in this session, from his own case), `position_id` (model pieces only). Rows that don't parse or use an unknown `point_type` are dropped, never guessed at.
 
-**Piece 1 — session review.** Follows the spec's Claude Suggestions rules (testing first, then the standing measure, instincts right and wrong, what was missed, what to consider next session), minus the client-explanations section. Point types: testing gap, test suggested, instinct right, instinct wrong, knowledge gap, and process for anything about the note, the questions or the flow (so it reaches the Builds review). Up to 3 web searches, only where a named test needs checking. Also writes a readable version of the rows to `notes.suggestions_text` for that note.
+**Piece 1 — session review.** Follows the spec's Claude Suggestions rules (testing first, then the standing measure, instincts right and wrong, what was missed, what to consider next session), minus the client-explanations section. Point types: testing gap, test suggested, instinct right, instinct wrong, knowledge gap, and process for anything about the note, the questions or the flow (so it reaches the Builds review). No web search, so it reuses the run's cache (tools sit ahead of the spec in the cache; adding any would mean paying to cache the spec again). Also writes a readable version of the rows to `notes.suggestions_text` for that note.
 
 **Piece 2 — one per model.** The function counts the `M1`, `M2`… lines in the Models to confirm section of the question reply and starts one piece per model, passing its number. Each piece:
 1. Reads Dante's answer for that model from the answers message. Confirmed or corrected → that answer is the model. No answer, or "not what I meant" with nothing in its place → the piece stops: nothing in his words, nothing logged.
@@ -116,7 +117,11 @@ The clinical rules come from the spec, not the code. Each piece sends the live s
 4. Writes one `development_points` row: `point_type` = model verdict, `point` = his model in his words, `how_to` = the refined model + client script, `why_it_matters` = the weakest link and what saying it that way risks, `position_id` = the match.
 5. Logs to the Reasoning Matrix as the spec says: matching position → two `reasoning_entries` (clinic observation: what he said in clinic, effect neutral; evidence check: the link verdicts with sources, effect supports or challenges). No match → a new `reasoning_positions` row in his wording, status open, then the same two entries under it. `happened_on` = the close date. No client names anywhere.
 
+**Papers worth reading (Dante, 30 Nov):** flagged, not sent to the ledger (a departure from the spec, which makes them "Read:" tasks). The model piece marks them in the evidence-check entry's `source_detail` with `[worth reading]`. Teaching from them is a job for Clinical Development: the Recall app there is to actively teach through his gaps as well as quiz, and papers are part of that material. How it does that is decided there, not here.
+
 Both pieces: `session_id` = the note id, `raised_by` = review. Model: the run's model (Opus by default).
+
+**Prompt shape for the pieces.** Same system prompt as the steps (spec + app contract), and the run's exchange as sent, so spec and transcript are read from cache when the review starts within a few minutes of the note. The piece's instructions go in one extra user message at the end ("this is the review step for the run above"), then the reply is read as JSON (first `[` or `{` to its match). Review input: `{ action: "review", piece: "session" | "model", model_no?, note_id, exchange, model? }`; it replies `{ started: true }` at once and does the work in the background.
 
 ### Feedback — Dante's own process notes
 

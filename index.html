@@ -134,7 +134,7 @@
   const $ = (id) => document.getElementById(id);
 
   // ---- Updates: a Home Screen app can sit on an old copy for days, so check on open and on return ----
-  const PAGE_VERSION = "0.8"; // keep in step with version.txt
+  const PAGE_VERSION = "0.9"; // keep in step with version.txt
   async function checkVersion() {
     try {
       const v = (await (await fetch(`./version.txt?t=${Date.now()}`, { cache: "no-store" })).text()).trim();
@@ -424,7 +424,7 @@
     if (!confirm("Close this run? Make sure the note is in Cliniko. The note is saved and the run is cleared from this phone.")) return;
     $("closeRun").disabled = true; $("err").textContent = "";
     try {
-      await invoke({ action: "close", note: run.result?.note || "", spec_version: run.result?.spec_version,
+      await invoke({ action: "close", note: run.result?.note || "", exchange: run.exchange, spec_version: run.result?.spec_version,
                      model: run.result?.model, cost_usd: run.cost || null });
       clearRun();
     } catch (e) { $("err").textContent = `Couldn't save the note, so the run is kept: ${e.message}. Try Close run again.`; }
