@@ -1,6 +1,9 @@
 // clinical_notes — the Clinical Notes Edge Function.
 // Logic lives in README.md ("Logic"). Code follows it; if they disagree, the README wins.
 //
+// v0.9 (2 Dec 2026): reliable review — the phone drops off and collects two review jobs (session, then models) and
+//   retries until both land; session points matched against earlier headlines (repeats link via same_as); all models
+//   in one call with no web search (evidence checked later). Close no longer starts the review itself.
 // v0.8 (30 Nov 2026): background review — close (with the exchange) starts one "review" call per piece:
 //   the session review (development points, suggestions_text) and one per confirmed model (verdict row + Reasoning Matrix).
 // v0.7 (29 Nov 2026): "close" action — saves the finished note to `notes` when a run is closed.
@@ -23,8 +26,8 @@
 // POST { action: "collect", job_id } -> { status: working|ready|failed|missing, locked_result?, error?, age_s? }
 // POST { action: "drop", job_id } -> { dropped: true }
 // POST { action: "close", note, spec_version?, model?, cost_usd? } -> { note_id }
-// POST { action: "close", ..., exchange } also starts the review: one { action: "review", piece: "session" | "model",
-//   model_no?, note_id, exchange, model? } call per piece, sent by the function itself with Dante's token -> { started: true }
+// POST { action: "review", piece: "session" | "models", note_id, exchange, model?, job: { id } } -> { job_id, status: "working" };
+//   collect with "collect" (status only; the output is written to development_points and the Reasoning Matrix)
 // POST { action: "feedback", text } -> { saved: true } (a development_points row: process, raised_by dante)
 //
 // Privacy: the transcript is held in memory for the request only and never parked. Writes: the finished,
@@ -36,7 +39,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 const MODELS: Record<string, string> = { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5" };
 const DEFAULT_MODEL = "opus";
 const MAX_TOKENS = 8000;
-// Web search, used by the review's model pieces.
+// Web search: not used at present (evidence checks moved out of the close flow, 2 Dec).
 const SEARCH_TOOL = { type: "web_search_20250305", name: "web_search", max_uses: 5 };
 const MAX_CONTINUES = 3;
 
@@ -94,7 +97,7 @@ async function latestSpec(db: any) {
   return data as { version: string; spec_text: string };
 }
 
-// Open Reasoning Matrix positions, for the review's model pieces.
+// Open Reasoning Matrix positions, for the models review.
 async function matrixPositions(db: any): Promise<string> {
   const { data, error } = await db
     .from("reasoning_positions")
@@ -311,47 +314,51 @@ async function stepNote(db: any, model: string, body: any) {
 }
 
 // ---- Background review (README: "Background review") ----
-// Clinical rules come from the spec; these messages only say which sections apply, the app's departures
-// (no four-item cap, every model critiqued, papers flagged not ledgered) and the JSON shape.
-const POINT_TYPES = ["testing gap", "test suggested", "instinct right", "instinct wrong", "knowledge gap", "process"];
-const REVIEW_SEARCH = (n: number) => ({ ...SEARCH_TOOL, max_uses: n });
+// Clinical rules come from the spec; these messages only say which section applies, the app's departures
+// (no four-item cap, repeats matched by headline, no searching at close) and the JSON shape.
+// Each piece is a job the phone drops off and collects (status only), and retries until it lands.
+const SESSION_TYPES = ["testing gap", "test suggested", "instinct right", "instinct wrong", "knowledge gap", "process"];
 
-const SESSION_REVIEW_MSG = `This is the review step for the run above. The run is closed and the note is final.
+const sessionReviewMsg = (known: string) => `This is the review step for the run above. The run is closed and the note is final.
 
 Apply the spec's CLAUDE SUGGESTIONS rules to this session, with these app changes:
-- No four-item cap. Include every point that would have changed the reasoning; nothing else.
-- Leave out client explanations; each model is reviewed separately.
+- No four-item cap. Include every point that would have changed the reasoning, every clear strength, and nothing else.
+- Leave out client explanations; they are reviewed separately.
 - Anything about how the note, the questions or the flow worked (anything that could change the spec or the app) is a "process" point.
+- Before writing a point, check it against the points already raised in earlier sessions, listed below by id. If this session's point is the same point (same gap or strength, even if worded differently), it is a repeat.
 
-Reply with a JSON array only, no other text. One object per point:
-{"point_type": one of ${POINT_TYPES.map((t) => `"${t}"`).join(", ")},
+Points already raised (id, type, headline):
+${known || "(none yet)"}
+
+Reply with a JSON array only, no other text. One object per point, in one of two shapes.
+A repeat: {"same_as": the id from the list, "point": one line on what happened this session, "why_it_matters": one line, or null}
+A new point: {"point_type": one of ${SESSION_TYPES.map((t) => `"${t}"`).join(", ")},
+ "headline": a short, stable name for the point (under 10 words) that a later session could match, e.g. "No compensation check in shoulder abduction",
  "region": string or null, "structure": string or null, "test_name": string or null,
  "point": what was done or said in this session, stated plainly (no third person, no subject),
- "how_to": the correct approach or better wording; for a test, position, what is applied, what counts as positive, and what a positive and a negative would each tell,
- "why_it_matters": what it cost or risked in this session, from this case}
-"instinct right" points name what was right and why, in "point" and "why_it_matters"; "how_to" may be null.
-No client names.`;
+ "how_to": the correct approach or better wording; for a test, position, what is applied, what counts as positive, and what a positive and a negative would each tell; null for instinct right,
+ "why_it_matters": what it cost or risked in this session, from this case; for instinct right, why it was right}
+Keep every field to one or two sentences, except how_to for a test. No client names.`;
 
-const modelReviewMsg = (n: number, positions: string) => `This is the review step for the run above. The run is closed and the note is final.
+const modelsReviewMsg = (count: number, positions: string) => `This is the review step for the run above. The run is closed and the note is final.
 
-Review model M${n} from the Models to confirm section, and only that model.
-If Dante's answers don't confirm M${n} or restate it in his own words, reply with exactly {"skip": true} and nothing else.
+Review the client explanations in the Models to confirm section (M1 to M${count}), using the spec's CLIENT EXPLANATIONS rules with these app changes: no web search (evidence is checked later, separately); every model gets looked at; papers are not suggested.
 
-Otherwise apply the spec's CLIENT EXPLANATIONS rules to the model as he confirmed or corrected it, with these app changes: this one model gets the full critique; papers worth reading are flagged in the reply, not sent anywhere.
-
-Open Reasoning Matrix positions (id in brackets):
+For each model, read Dante's answer. If he didn't confirm it or restate it in his own words, return {"n": number, "skip": true}.
+Otherwise compare the model, as he confirmed or corrected it, with these open Reasoning Matrix positions (id in brackets):
 ${positions || "(none)"}
 
-Reply with one JSON object only, no other text:
-{"model": the model in Dante's confirmed words,
- "position_id": the id of the matching or closely related position above, or null,
- "links": [{"link": "A leads to B", "verdict": "established" | "plausible but unproven" | "inference", "sources": [{"title": "", "url": ""}]}],
- "weakest_link": the weakest link and what saying it this way to clients risks,
- "refined_model": what is actually more accurate,
- "client_script": one or two plain sentences to say in clinic instead,
- "effect": "supports" | "challenges" | "neutral" (what the evidence does to the matching position, or to this model),
- "worth_reading": [{"title": "", "url": ""}]}
-Search the evidence before any verdict, at most 5 searches. "I don't know" beats a hedged guess. No client names.`;
+Reply with a JSON array only, no other text, one object per model:
+{"n": the model number,
+ "model": the model in Dante's confirmed words,
+ "match": "same" (a position above already says this) | "different" (a position covers it but this says it differently: more confidently than recorded, or a version already moved on from) | "new" (no position covers it),
+ "position_id": the matching position's id for same or different, else null,
+ "headline": a short name for the model (under 10 words),
+ "difference": for different, one or two sentences on how it differs from the recorded position, else null,
+ "weakest_link": for new, the weakest link and what saying it this way to clients risks, else null,
+ "refined_model": for new, what is more accurate, else null,
+ "client_script": for new, one or two plain sentences to say in clinic instead, else null}
+For new models, judge from what you already know and say where you are unsure; "I don't know" beats a hedged guess. No client names.`;
 
 // The first JSON array ("[") or object ("{") in the reply, as expected (text blocks may carry words around it).
 function extractJson(text: string, open: "[" | "{"): any {
@@ -366,9 +373,10 @@ function extractJson(text: string, open: "[" | "{"): any {
     else if (c === open) depth++;
     else if (c === close && --depth === 0) return JSON.parse(text.slice(start, i + 1));
   }
-  throw new Error("Unfinished JSON in the review reply");
+  throw new Error("Unfinished JSON in the review reply (cut off?)");
 }
 const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+const shorten = (s: string, n = 80) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 // How many models (M1, M2…) the question reply asked about.
 function modelCount(exchange: { role: string; content: string }[]): number {
@@ -378,84 +386,103 @@ function modelCount(exchange: { role: string; content: string }[]): number {
   return nums.length ? Math.min(Math.max(...nums), 10) : 0;
 }
 
+async function sessionDone(db: any, noteId: string) {
+  const { data } = await db.from("notes").select("suggestions_text").eq("id", noteId).maybeSingle();
+  if (!data) throw new Error("That note isn't saved, so there's nothing to review");
+  return data.suggestions_text !== null;
+}
+async function modelsDone(db: any, noteId: string, exchange: any[]) {
+  if (modelCount(exchange) === 0) return true;
+  const { count } = await db.from("development_points").select("id", { count: "exact", head: true })
+    .eq("session_id", noteId).eq("point_type", "model verdict");
+  return (count ?? 0) > 0;
+}
+
 async function reviewSession(db: any, model: string, noteId: string, exchange: any[]) {
   const spec = await latestSpec(db);
-  // No tools here: tools sit ahead of the system prompt in the cache, so leaving them out reuses the run's cache.
-  const r = await callClaude(model, spec.spec_text, [...exchange, { role: "user", content: SESSION_REVIEW_MSG }]);
+  const { data: origins, error: oErr } = await db.from("development_points")
+    .select("id, point_type, headline, region, structure, test_name")
+    .eq("raised_by", "review").is("same_as", null).not("headline", "is", null).neq("point_type", "model verdict")
+    .order("created_at", { ascending: true });
+  if (oErr) throw new Error("Couldn't load earlier points");
+  const byId = new Map((origins ?? []).map((o: any) => [o.id, o]));
+  const known = (origins ?? []).map((o: any) => `- [${o.id}] (${o.point_type}) ${o.headline}`).join("\n");
+  // No tools: tools sit ahead of the system prompt in the cache, so leaving them out reuses the run's cache.
+  const r = await callClaude(model, spec.spec_text, [...exchange, { role: "user", content: sessionReviewMsg(known) }]);
   const items = extractJson(r.text, "[");
   if (!Array.isArray(items)) throw new Error("Session review reply wasn't a list");
-  const rows = items.filter((p: any) => POINT_TYPES.includes(p?.point_type) && str(p?.point)).map((p: any) => ({
-    session_id: noteId, raised_by: "review", point_type: p.point_type, region: str(p.region), structure: str(p.structure),
-    test_name: str(p.test_name), point: str(p.point), how_to: str(p.how_to), why_it_matters: str(p.why_it_matters),
-  }));
+  const rows: any[] = [];
+  for (const p of items) {
+    const origin = typeof p?.same_as === "string" ? byId.get(p.same_as) as any : null;
+    if (origin) {
+      if (!str(p.point)) continue;
+      rows.push({ session_id: noteId, raised_by: "review", same_as: origin.id, point_type: origin.point_type, headline: origin.headline,
+        region: origin.region, structure: origin.structure, test_name: origin.test_name, point: str(p.point), how_to: null,
+        why_it_matters: str(p.why_it_matters) });
+    } else if (SESSION_TYPES.includes(p?.point_type) && str(p?.point)) {
+      rows.push({ session_id: noteId, raised_by: "review", same_as: null, point_type: p.point_type,
+        headline: str(p.headline) ?? shorten(str(p.point)!), region: str(p.region), structure: str(p.structure),
+        test_name: str(p.test_name), point: str(p.point), how_to: str(p.how_to), why_it_matters: str(p.why_it_matters) });
+    }
+  }
   if (rows.length) {
     const { error } = await db.from("development_points").insert(rows);
     if (error) throw new Error("Couldn't save the session review rows");
   }
-  const readable = rows.map((p: any) =>
-    `- [${p.point_type}]${p.test_name ? ` ${p.test_name}:` : ""} ${p.point}` +
-    (p.how_to ? `\n  Better: ${p.how_to}` : "") + (p.why_it_matters ? `\n  Why it matters: ${p.why_it_matters}` : "")).join("\n");
-  await db.from("notes").update({ suggestions_text: readable || "(nothing worth raising)" }).eq("id", noteId);
-  console.log(`review session ${noteId}: ${rows.length} rows, US$${cost(model, r.usage)}`);
+  const readable = rows.map((p: any) => p.same_as
+    ? `- [${p.point_type}, again] ${p.headline}: ${p.point}${p.why_it_matters ? `\n  Why it matters: ${p.why_it_matters}` : ""}`
+    : `- [${p.point_type}] ${p.headline}: ${p.point}` + (p.how_to ? `\n  Better: ${p.how_to}` : "") +
+      (p.why_it_matters ? `\n  Why it matters: ${p.why_it_matters}` : "")).join("\n");
+  // suggestions_text doubles as the "session review landed" marker, so it's written last and never left empty.
+  const { error: nErr } = await db.from("notes").update({ suggestions_text: readable || "(nothing worth raising)" }).eq("id", noteId);
+  if (nErr) throw new Error("Couldn't mark the session review as done");
+  const repeats = rows.filter((x) => x.same_as).length;
+  console.log(`review session ${noteId}: ${rows.length} rows (${repeats} repeats), out ${r.usage.output_tokens} tokens, US$${cost(model, r.usage)}`);
 }
 
-async function reviewModel(db: any, model: string, noteId: string, exchange: any[], n: number) {
+async function reviewModels(db: any, model: string, noteId: string, exchange: any[]) {
+  const count = modelCount(exchange);
+  if (!count) return;
   const spec = await latestSpec(db);
   const { data: open } = await db.from("reasoning_positions").select("id").is("succeeded_by", null);
   const openIds = new Set((open ?? []).map((p: any) => p.id));
-  const r = await callClaude(model, spec.spec_text,
-    [...exchange, { role: "user", content: modelReviewMsg(n, await matrixPositions(db)) }], [REVIEW_SEARCH(5)]);
-  const v = extractJson(r.text, "{");
-  if (v?.skip) { console.log(`review model M${n} ${noteId}: not confirmed, skipped`); return; }
-  const said = str(v?.model);
-  if (!said) throw new Error(`M${n}: no model in the reply`);
-  const links = Array.isArray(v.links) ? v.links : [];
-  const effect = ["supports", "challenges", "neutral"].includes(v.effect) ? v.effect : "neutral";
+  const r = await callClaude(model, spec.spec_text, [...exchange, { role: "user", content: modelsReviewMsg(count, await matrixPositions(db)) }]);
+  const items = extractJson(r.text, "[");
+  if (!Array.isArray(items)) throw new Error("Models review reply wasn't a list");
   const today = new Date().toLocaleDateString("en-CA", { timeZone: "Australia/Sydney" });
-
-  // The Matrix: matching position, or a new one in his words.
-  let positionId = openIds.has(v.position_id) ? v.position_id : null;
-  if (!positionId) {
-    const { data, error } = await db.from("reasoning_positions").insert({ statement: said, status: "open" }).select("id").single();
-    if (error || !data) throw new Error(`M${n}: couldn't add the new position`);
-    positionId = data.id;
+  let logged = 0;
+  for (const v of items) {
+    if (v?.skip) continue;
+    const said = str(v?.model);
+    if (!said) continue;
+    let match = ["same", "different", "new"].includes(v.match) ? v.match : "new";
+    let positionId = match !== "new" && openIds.has(v.position_id) ? v.position_id : null;
+    if (!positionId) {
+      match = "new";
+      const { data, error } = await db.from("reasoning_positions").insert({ statement: said, status: "open" }).select("id").single();
+      if (error || !data) throw new Error(`M${v.n}: couldn't add the new position`);
+      positionId = data.id;
+    }
+    const difference = match === "different" ? str(v.difference) : null;
+    const { error: entErr } = await db.from("reasoning_entries").insert({
+      position: positionId, happened_on: today, source_type: "clinic observation", source_detail: `Clinical Notes review, note ${noteId}`,
+      what_happened: `Explained to a client: ${said}${difference ? `\n\nDiffers from the recorded position: ${difference}` : ""}`, effect: "neutral" });
+    if (entErr) throw new Error(`M${v.n}: couldn't log to the Reasoning Matrix`);
+    const { data: first } = await db.from("development_points").select("id, headline").eq("point_type", "model verdict")
+      .eq("position_id", positionId).is("same_as", null).order("created_at", { ascending: true }).limit(1).maybeSingle();
+    const howTo = match === "new"
+      ? [str(v.refined_model), str(v.client_script) ? `Say instead: ${v.client_script}` : null,
+         "(From Claude's own knowledge; not yet checked against evidence.)"].filter(Boolean).join("\n\n")
+      : null;
+    const { error } = await db.from("development_points").insert({
+      session_id: noteId, raised_by: "review", point_type: "model verdict", point: said, position_id: positionId,
+      same_as: first?.id ?? null, headline: first?.headline ?? str(v.headline) ?? shorten(said),
+      how_to: howTo, why_it_matters: match === "new" ? str(v.weakest_link) : difference,
+    });
+    if (error) throw new Error(`M${v.n}: couldn't save the model verdict row`);
+    logged++;
   }
-  const sources = new Map<string, string>();
-  for (const l of links) for (const s of l?.sources ?? []) if (str(s?.url)) sources.set(s.url, str(s.title) ?? s.url);
-  const worth = Array.isArray(v.worth_reading) ? v.worth_reading : [];
-  const reading = new Set(worth.map((s: any) => s?.url).filter(Boolean));
-  for (const s of worth) if (str(s?.url) && !sources.has(s.url)) sources.set(s.url, str(s.title) ?? s.url);
-  const sourceDetail = [...sources].map(([url, title]) => `${title} — ${url}${reading.has(url) ? " [worth reading]" : ""}`).join("\n");
-  const verdicts = links.map((l: any) => `${str(l?.link) ?? "?"}: ${str(l?.verdict) ?? "?"}`).join("\n");
-  const { error: entErr } = await db.from("reasoning_entries").insert([
-    { position: positionId, happened_on: today, source_type: "clinic observation", source_detail: `Clinical Notes review, note ${noteId}`,
-      what_happened: `Explained to a client: ${said}`, effect: "neutral" },
-    { position: positionId, happened_on: today, source_type: "evidence check", source_detail: sourceDetail || null,
-      what_happened: `${verdicts}${str(v.refined_model) ? `\n\nMore accurate: ${v.refined_model}` : ""}`, effect },
-  ]);
-  if (entErr) throw new Error(`M${n}: couldn't log to the Reasoning Matrix`);
-
-  const { error } = await db.from("development_points").insert({
-    session_id: noteId, raised_by: "review", point_type: "model verdict", point: said, position_id: positionId,
-    how_to: [str(v.refined_model), str(v.client_script) ? `Say instead: ${v.client_script}` : null].filter(Boolean).join("\n\n") || null,
-    why_it_matters: str(v.weakest_link),
-  });
-  if (error) throw new Error(`M${n}: couldn't save the model verdict row`);
-  console.log(`review model M${n} ${noteId}: logged, US$${cost(model, r.usage)}`);
-}
-
-// Close starts the pieces by calling this function once per piece, with Dante's own sign-in token.
-function startReview(req: Request, noteId: string, exchange: any[], modelKey: string) {
-  const url = `${Deno.env.get("SUPABASE_URL")}/functions/v1/clinical_notes`;
-  const headers = { Authorization: req.headers.get("authorization") ?? "", apikey: Deno.env.get("SUPABASE_ANON_KEY") ?? "",
-    "content-type": "application/json" };
-  const pieces: any[] = [{ piece: "session" }];
-  for (let n = 1; n <= modelCount(exchange); n++) pieces.push({ piece: "model", model_no: n });
-  const calls = pieces.map((p) =>
-    fetch(url, { method: "POST", headers, body: JSON.stringify({ action: "review", ...p, note_id: noteId, exchange, model: modelKey }) })
-      .then((r) => { if (!r.ok) console.error(`review ${p.piece}${p.model_no ?? ""} didn't start: HTTP ${r.status}`); },
-            (e) => console.error(`review ${p.piece} didn't start:`, (e as Error).message)));
-  EdgeRuntime.waitUntil(Promise.all(calls));
+  console.log(`review models ${noteId}: ${logged} of ${count} logged, out ${r.usage.output_tokens} tokens, US$${cost(model, r.usage)}`);
 }
 
 Deno.serve(async (req) => {
@@ -506,24 +533,35 @@ Deno.serve(async (req) => {
         cost_usd,
       }).select("id").single();
       if (error || !data) throw new Error("Couldn't save the note");
-      // The review runs from the exchange the page sends; older pages send none and just save the note.
-      if (validExchange(body.exchange)) {
-        const key = Object.keys(MODELS).find((k) => MODELS[k] === body.model) ?? DEFAULT_MODEL;
-        startReview(req, data.id, body.exchange, key);
-      }
       return json({ note_id: data.id });
     }
 
     if (body.action === "review") {
       const noteId = String(body.note_id ?? "");
-      if (!UUID.test(noteId) || !validExchange(body.exchange)) return json({ error: "Bad review request" }, 400);
-      const n = Number(body.model_no);
-      const work = body.piece === "session" ? reviewSession(db, model, noteId, body.exchange)
-        : body.piece === "model" && Number.isInteger(n) && n >= 1 && n <= 10 ? reviewModel(db, model, noteId, body.exchange, n)
-        : null;
-      if (!work) return json({ error: "Unknown review piece" }, 400);
-      EdgeRuntime.waitUntil(work.catch((e) => console.error(`review ${body.piece}${body.model_no ?? ""} failed:`, (e as Error).message)));
-      return json({ started: true });
+      const jobId = String(body.job?.id ?? "");
+      const piece = body.piece === "session" || body.piece === "models" ? body.piece : null;
+      if (!piece || !UUID.test(noteId) || !UUID.test(jobId) || !validExchange(body.exchange)) return json({ error: "Bad review request" }, 400);
+      await sweep(db);
+      const { error: insErr } = await db.from("pickups").insert({ id: jobId, step: `review_${piece}` });
+      if (insErr) return insErr.code === "23505" ? json({ job_id: jobId, status: "working" }) : json({ error: "Couldn't start the review" }, 500);
+      shutdownDb = db; activeJobs.add(jobId);
+      const work = (async () => {
+        try {
+          const done = piece === "session" ? await sessionDone(db, noteId) : await modelsDone(db, noteId, body.exchange);
+          if (!done) {
+            if (piece === "session") await reviewSession(db, model, noteId, body.exchange);
+            else await reviewModels(db, model, noteId, body.exchange);
+          }
+          await db.from("pickups").update({ status: "ready" }).eq("id", jobId);
+        } catch (e) {
+          console.error(`review ${piece} ${noteId} failed:`, (e as Error).message); // message only
+          await db.from("pickups").update({ status: "failed", error: (e as Error).message.slice(0, 300) }).eq("id", jobId);
+        } finally {
+          activeJobs.delete(jobId);
+        }
+      })();
+      EdgeRuntime.waitUntil(work);
+      return json({ job_id: jobId, status: "working" });
     }
 
     if (body.action === "feedback") {

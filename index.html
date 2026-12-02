@@ -79,6 +79,8 @@
   <section id="app" hidden>
     <!-- View 1: paste -->
     <div id="vPaste">
+      <div id="reviewLine" class="hint" hidden></div>
+      <div id="reviewRetryWrap" class="actions" hidden style="margin-top:6px"><button id="reviewRetry" class="line">Retry review</button></div>
       <label for="transcript">Transcript</label>
       <textarea id="transcript" placeholder="Paste the Heidi transcript"></textarea>
       <label for="dictation">Extra dictation or context (optional)</label>
@@ -134,7 +136,7 @@
   const $ = (id) => document.getElementById(id);
 
   // ---- Updates: a Home Screen app can sit on an old copy for days, so check on open and on return ----
-  const PAGE_VERSION = "0.9"; // keep in step with version.txt
+  const PAGE_VERSION = "1.0"; // keep in step with version.txt
   async function checkVersion() {
     try {
       const v = (await (await fetch(`./version.txt?t=${Date.now()}`, { cache: "no-store" })).text()).trim();
@@ -415,21 +417,79 @@
     $("copyNote").textContent = "Copied"; setTimeout(() => ($("copyNote").textContent = "Copy note"), 1500);
   });
 
-  // Closing clears the run from this phone. (The Supabase writes join this at build step 7.)
+  // Clears the open run from the screen and its storage. After Close run, the run's review copy lives on in "reviews pending".
   function clearRun() {
     if (run.job) invoke({ action: "drop", job_id: run.job.id }).catch(() => {});
     localStorage.removeItem(RUN_KEY); run = blankRun(); $("err").textContent = ""; render(); window.scrollTo(0, 0); }
-  // Close run = the note is in Cliniko. Save it to Supabase first; only then clear the run from the phone.
+  // Close run = the note is in Cliniko. Save the note first; then the run moves to "reviews pending" on this phone
+  // (out of sight) until its review has landed, and the screen clears for the next client.
   $("closeRun").addEventListener("click", async () => {
-    if (!confirm("Close this run? Make sure the note is in Cliniko. The note is saved and the run is cleared from this phone.")) return;
+    if (!confirm("Close this run? Make sure the note is in Cliniko. The note is saved, and the run stays on this phone only until its review has gone through.")) return;
     $("closeRun").disabled = true; $("err").textContent = "";
     try {
-      await invoke({ action: "close", note: run.result?.note || "", exchange: run.exchange, spec_version: run.result?.spec_version,
-                     model: run.result?.model, cost_usd: run.cost || null });
-      clearRun();
+      const { note_id } = await invoke({ action: "close", note: run.result?.note || "", spec_version: run.result?.spec_version,
+                                         model: run.result?.model, cost_usd: run.cost || null });
+      if (run.exchange) {
+        reviews.push({ note_id, exchange: run.exchange, model: run.model, done: { session: false, models: false },
+                       job: null, fails: 0, last_error: "", wait_until: 0, stuck: false });
+        saveReviews();
+      }
+      clearRun(); reviewTick();
     } catch (e) { $("err").textContent = `Couldn't save the note, so the run is kept: ${e.message}. Try Close run again.`; }
     finally { $("closeRun").disabled = false; }
   });
+
+  // ---- Reviews pending: each closed run stays on this phone until both review jobs have landed (README) ----
+  const REVIEWS_KEY = "clinical_notes_reviews";
+  let reviews = (() => { try { return JSON.parse(localStorage.getItem(REVIEWS_KEY) || "[]"); } catch { return []; } })();
+  function saveReviews() { try { localStorage.setItem(REVIEWS_KEY, JSON.stringify(reviews)); } catch {} renderReviews(); }
+  function renderReviews() {
+    const r = reviews[0];
+    $("reviewLine").hidden = !r;
+    $("reviewRetryWrap").hidden = !r?.stuck;
+    if (!r) return;
+    const n = reviews.length, many = n > 1 ? ` (${n} runs)` : "";
+    $("reviewLine").textContent = r.stuck ? `Review stuck${many}: ${r.last_error}. The run is kept on this phone.`
+      : r.fails ? `Review retrying${many}: ${r.last_error}`
+      : `${n} review${n > 1 ? "s" : ""} pending…`;
+  }
+  const MAX_FAILS = 5;
+  function reviewFailed(r, msg) {
+    r.job = null; r.fails++; r.last_error = msg; r.wait_until = Date.now() + 15000 * r.fails;
+    if (r.fails >= MAX_FAILS) r.stuck = true;
+    saveReviews();
+  }
+  let reviewBusy = false;
+  async function reviewTick() {
+    if (reviewBusy || document.hidden || !reviews.length) return;
+    const r = reviews[0];
+    if (r.stuck || Date.now() < r.wait_until) return;
+    reviewBusy = true;
+    try {
+      if (!r.job) {
+        const piece = !r.done.session ? "session" : !r.done.models ? "models" : null;
+        if (!piece) { reviews.shift(); saveReviews(); return; } // both landed: the run (and its transcript) is deleted here
+        r.job = { id: crypto.randomUUID(), piece, started: Date.now() }; saveReviews();
+        try { await invoke({ action: "review", piece, note_id: r.note_id, exchange: r.exchange, model: r.model, job: { id: r.job.id } }); }
+        catch (e) { if (e.status) reviewFailed(r, e.message); }
+        return;
+      }
+      const res = await invoke({ action: "collect", job_id: r.job.id });
+      const age = (Date.now() - r.job.started) / 1000;
+      if (res.status === "ready") {
+        r.done[r.job.piece] = true; invoke({ action: "drop", job_id: r.job.id }).catch(() => {});
+        r.job = null; r.fails = 0; r.last_error = ""; saveReviews();
+      } else if (res.status === "failed") { invoke({ action: "drop", job_id: r.job.id }).catch(() => {}); reviewFailed(r, res.error || "the review failed"); }
+      else if (res.status === "missing" && age > 20) reviewFailed(r, "the review didn't go through");
+      else if (res.status === "working" && age > 240) reviewFailed(r, "the review seems to have stopped");
+    } catch {
+      // Offline or frozen mid-ask: try again on the next tick.
+    } finally { reviewBusy = false; }
+  }
+  $("reviewRetry").addEventListener("click", () => { const r = reviews[0]; if (!r) return; r.stuck = false; r.fails = 0; r.wait_until = 0; saveReviews(); reviewTick(); });
+  setInterval(reviewTick, 3000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) reviewTick(); });
+  renderReviews(); reviewTick();
   $("startOver").addEventListener("click", () => {
     if (confirm("Start over? This run's questions and answers are cleared from this phone.")) clearRun();
   });

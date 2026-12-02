@@ -76,52 +76,51 @@ Parked for later (Dante, 29 Nov): a progress bar estimated from past run times. 
 
 ### Close run — save the note
 
-Input: `{ action: "close", note, exchange?, spec_version?, model?, cost_usd? }`
+Input: `{ action: "close", note, spec_version?, model?, cost_usd? }`
 
 1. Check auth. Reject an empty note.
-2. Insert one `notes` row: `note_text` = the note exactly as shown (the spec already de-identifies it), `spec_version` and `model` from the note step, `cost_usd` = questions + note steps together. `suggestions_text` and `corrections` stay empty for now (the review and the corrections call fill them later).
+2. Insert one `notes` row: `note_text` = the note exactly as shown (the spec already de-identifies it), `spec_version` and `model` from the note step, `cost_usd` = questions + note steps together. `suggestions_text` is filled by the session review; `corrections` later by the corrections call.
 3. Return `{ note_id }`.
-4. If `exchange` came with it, start the background review (below). Older pages that send no exchange just save the note.
 
-The page sends this when Dante confirms Close run. Only after it succeeds is the run cleared from the phone; if it fails, the run stays and the error shows, so a note is never lost. Start over (before a note exists) saves nothing.
+The page sends this when Dante confirms Close run. If it fails, the run stays and the error shows, so a note is never lost. If it succeeds, the run leaves the screen but stays on the phone until its review has landed (below). Start over (before a note exists) saves nothing.
 
-### Background review — how it runs (plumbing)
+### Background review — how it runs
 
-Decided 30 Nov (Dante): the review runs from what the page sends at close, split into short pieces, and the function starts the pieces itself so the phone can close straight away.
+Decided 2 Dec (Dante), after the first real run lost its session review silently: **the session review must always land somewhere**; nothing about it needs to come back to the app. The transcript lives only on the phone, so the phone holds the run until the review is safely written, and retries until it is.
 
-1. **What close sends.** Close now also sends `exchange`: the whole run (transcript message, question reply, answers message, note reply). The page already holds all of it.
-2. **Close saves first.** The note row is written exactly as before and `{ note_id }` comes back at once. A failed review never touches the saved note.
-3. **Fan out.** Once the note is saved, the function sends itself one `{ action: "review", piece, note_id, exchange }` call per piece, in the background (`EdgeRuntime.waitUntil`). Each call is its own function run with its own time limit (about 150 s on the free plan), so no single piece can run the whole review over the limit.
-4. **Auth for the self-calls.** Each self-call carries the same sign-in token that close came with, so the normal owner check applies and no new secret is needed. The pieces start within seconds, well inside the token's life.
-5. **Pieces.** One piece for testing gaps and process points, plus one piece per model in "Models to confirm" (evidence search + critique). What each piece asks and writes is set out below, written before it's coded.
-6. **What's kept.** The transcript passes through each piece's working memory only and is never written. Each piece writes its rows to `development_points` (`session_id` = the note id, `raised_by` = review). A failed piece logs its message only and writes nothing; the other pieces carry on. A failed piece can't be re-run later, because nothing it needs is kept (accepted, 30 Nov).
+1. **After close** the phone moves the run into a "reviews pending" list on the phone (note id, the whole exchange, the model) and clears the screen for the next client.
+2. **Two jobs, one after the other**, each dropped off and collected like the steps (see Pickup): first `review_session`, then `review_models`. One at a time, so the two never share a server's time limit. Input: `{ action: "review", piece: "session" | "models", note_id, exchange, model?, job: { id } }`. Each replies `{ job_id, status: "working" }` at once and works in the background; its output goes to the database, so the parked pickup carries a status only, no locked result.
+3. **Already done?** Before working, each job checks whether that piece has already landed for this note (session: `notes.suggestions_text` is filled; models: any model verdict rows for the session). If so it reports ready without calling Claude again, so a retry never writes twice.
+4. **Collect.** The phone checks each job every few seconds while the app is open and whenever it comes back into view. Ready → the piece is done. Failed, missing after 20 s, or still working after 4 min → that piece is retried.
+5. **Retry.** Automatic, with a short wait between tries. After 5 failed tries in a row it stops retrying by itself and shows a "Retry review" button, so a broken review can't keep spending on API calls unseen. The run stays on the phone either way.
+6. **Done.** When both pieces have landed the phone deletes the run. Only then is the transcript gone from the phone.
+7. **Visible.** The paste screen shows a line while anything is pending: "1 review pending", or "Review retrying: <reason>", or "Review stuck: <reason>" with the button.
 
-### Background review — the pieces
+The transcript passes through the function's memory only and is never written to Supabase.
 
-The clinical rules come from the spec, not the code. Each piece sends the live spec (cached, as in the steps) plus a short **review contract** that names which spec sections the piece follows and how to return them as rows. Where the contract departs from the spec, that's listed here.
+### Background review — what each piece does
 
-**Departures from the spec (Dante, 30 Nov):**
-- No four-item cap. The cap exists so a block gets read; these rows go to Recall, which merges repeats. Every point that passes the spec's own test (it would have changed the reasoning) is written.
-- No read-back of what the critique is reacting to beyond `point`: every row states what he did or said plainly, then the fix, then why it mattered in this session.
-- Every model is critiqued, one piece each, instead of the weakest first and the rest one per reply.
-- Counting is Recall's job: a gap that recurs is a new row each session, and Recall groups rows by item, so the recurrence count comes for free.
+Clinical rules come from the spec, not the code. Each piece sends the live spec (cached) plus the run's exchange, then one extra user message saying which spec section applies, the app's departures from it, and the JSON shape. The reply is read as JSON; items that don't parse or use an unknown type are dropped, never guessed at. No web search in either piece. Model: the run's model (Opus by default).
 
-**Row shape** (every piece returns a JSON array of these): `point_type`, `region`, `structure`, `test_name`, `point` (what he did or said, plainly; a model in his confirmed words), `how_to` (the correct approach or better wording), `why_it_matters` (what it cost or risked in this session, from his own case), `position_id` (model pieces only). Rows that don't parse or use an unknown `point_type` are dropped, never guessed at.
+**Departures from the spec (Dante, 30 Nov and 2 Dec):** no four-item cap; every model gets looked at, not only the weakest; no evidence searches at close (evidence checks happen later, outside this flow); papers are never sent to the ledger.
 
-**Piece 1 — session review.** Follows the spec's Claude Suggestions rules (testing first, then the standing measure, instincts right and wrong, what was missed, what to consider next session), minus the client-explanations section. Point types: testing gap, test suggested, instinct right, instinct wrong, knowledge gap, and process for anything about the note, the questions or the flow (so it reaches the Builds review). No web search, so it reuses the run's cache (tools sit ahead of the spec in the cache; adding any would mean paying to cache the spec again). Also writes a readable version of the rows to `notes.suggestions_text` for that note.
+**`development_points` is the hand-off to the Recall app** (Clinical Development). Clinical Notes writes; Recall only reads. Every column's meaning is stored in the database as a column description. Add-only: rows are never edited.
 
-**Piece 2 — one per model.** The function counts the `M1`, `M2`… lines in the Models to confirm section of the question reply and starts one piece per model, passing its number. Each piece:
-1. Reads Dante's answer for that model from the answers message. Confirmed or corrected → that answer is the model. No answer, or "not what I meant" with nothing in its place → the piece stops: nothing in his words, nothing logged.
-2. Reads the open Reasoning Matrix positions and picks the matching one, or none.
-3. Follows the spec's client-explanations rules: up to 5 web searches, each link judged (established / plausible but unproven / inference), the refined model, a one- or two-sentence client script.
-4. Writes one `development_points` row: `point_type` = model verdict, `point` = his model in his words, `how_to` = the refined model + client script, `why_it_matters` = the weakest link and what saying it that way risks, `position_id` = the match.
-5. Logs to the Reasoning Matrix as the spec says: matching position → two `reasoning_entries` (clinic observation: what he said in clinic, effect neutral; evidence check: the link verdicts with sources, effect supports or challenges). No match → a new `reasoning_positions` row in his wording, status open, then the same two entries under it. `happened_on` = the close date. No client names anywhere.
+**Piece 1 — session review** (the spec's Claude Suggestions rules, minus client explanations).
+1. Load the headline of every first-time point raised before (`same_as` blank, not a model verdict), each with its id and type.
+2. One call: Claude lists every point from this session (testing gap, test suggested, instinct right, instinct wrong, knowledge gap, process) and checks each against those headlines.
+   - **Raised before** → `{ same_as, point, why_it_matters? }`: one line on what happened this time. The row copies type, headline, region, structure and test from the first row; `how_to` stays blank (it's on the first row).
+   - **New** → the full row: `point_type`, `headline` (short, stable name), `region`, `structure`, `test_name`, `point` (what he did, plainly), `how_to` (the fix; for a test, how to do it and what positive and negative each mean), `why_it_matters` (what it cost or risked in this session).
+3. Write all rows in one insert (`session_id` = the note id, `raised_by` = review), then a readable version to `notes.suggestions_text` (also the "done" marker; "(nothing worth raising)" if empty).
 
-**Papers worth reading (Dante, 30 Nov):** flagged, not sent to the ledger (a departure from the spec, which makes them "Read:" tasks). The model piece marks them in the evidence-check entry's `source_detail` with `[worth reading]`. Teaching from them is a job for Clinical Development: the Recall app there is to actively teach through his gaps as well as quiz, and papers are part of that material. How it does that is decided there, not here.
-
-Both pieces: `session_id` = the note id, `raised_by` = review. Model: the run's model (Opus by default).
-
-**Prompt shape for the pieces.** Same system prompt as the steps (spec + app contract), and the run's exchange as sent, so spec and transcript are read from cache when the review starts within a few minutes of the note. The piece's instructions go in one extra user message at the end ("this is the review step for the run above"), then the reply is read as JSON (first `[` or `{` to its match). Review input: `{ action: "review", piece: "session" | "model", model_no?, note_id, exchange, model? }`; it replies `{ started: true }` at once and does the work in the background.
+**Piece 2 — models** (one call for all of them; the spec's Client Explanations rules, without searching).
+1. The function counts the `M1`, `M2`… lines in the Models to confirm section. None → done, nothing to write.
+2. Claude reads his answer for each model. Not confirmed or restated in his words → skipped. Otherwise it compares the model with the open Reasoning Matrix positions:
+   - **Same** as a recorded position → logged as said again.
+   - **Different** (matches a position but says it differently: more confident than recorded, or a version he's moved on from) → a short note on the difference.
+   - **New** → a new position in his words, plus a short critique from Claude's own knowledge (weakest link, what's more accurate, a client script), marked as not yet checked against evidence.
+3. Writes, per model: a `clinic observation` entry in `reasoning_entries` under the position (new positions created first, status open); then one `development_points` row, `point_type` = model verdict, `point` = his words, `position_id`, `headline`, and `same_as` = the first model verdict row for that position if there is one.
+4. **Evidence later.** A position with no `evidence check` entry hasn't been checked. Recall (on request) or a scheduled job can find and research those later; that's designed outside this build.
 
 ### Feedback — Dante's own process notes
 
