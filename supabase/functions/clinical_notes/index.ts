@@ -1,6 +1,8 @@
 // clinical_notes — the Clinical Notes Edge Function.
 // Logic lives in README.md ("Logic"). Code follows it; if they disagree, the README wins.
 //
+// v0.9.1 (4 Dec 2026): output cap 8,000 -> 24,000 tokens after a note was cut off; the note step logs where its
+//   output went (lengths and block types only).
 // v0.9 (2 Dec 2026): reliable review — the phone drops off and collects two review jobs (session, then models) and
 //   retries until both land; session points matched against earlier headlines (repeats link via same_as); all models
 //   in one call with no web search (evidence checked later). Close no longer starts the review itself.
@@ -38,7 +40,7 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 
 const MODELS: Record<string, string> = { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5" };
 const DEFAULT_MODEL = "opus";
-const MAX_TOKENS = 8000;
+const MAX_TOKENS = 24000;
 // Web search: not used at present (evidence checks moved out of the close flow, 2 Dec).
 const SEARCH_TOOL = { type: "web_search_20250305", name: "web_search", max_uses: 5 };
 const MAX_CONTINUES = 3;
@@ -125,6 +127,7 @@ async function callClaude(model: string, spec: string, messages: any[], tools?: 
     i === 0 ? { role: m.role, content: [{ type: "text", text: m.content, cache_control: { type: "ephemeral" } }] } : m);
   const usage = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, web_search_requests: 0 };
   const texts: string[] = [];
+  const hidden: Record<string, number> = {}; // non-text blocks (e.g. thinking), counted by type for the logs
   const sources = new Map<string, string>();
   let stop = "";
   for (let i = 0; i <= MAX_CONTINUES; i++) {
@@ -151,7 +154,7 @@ async function callClaude(model: string, spec: string, messages: any[], tools?: 
     usage.cache_read_input_tokens += u.cache_read_input_tokens ?? 0;
     usage.web_search_requests += u.server_tool_use?.web_search_requests ?? 0;
     for (const c of data.content ?? []) {
-      if (c.type !== "text") continue;
+      if (c.type !== "text") { hidden[c.type] = (hidden[c.type] ?? 0) + 1; continue; }
       texts.push(c.text);
       for (const cit of c.citations ?? []) if (cit.url) sources.set(cit.url, cit.title ?? cit.url);
     }
@@ -161,7 +164,7 @@ async function callClaude(model: string, spec: string, messages: any[], tools?: 
   }
   const text = texts.join("").trim();
   if (!text) throw new Error(`Empty reply (stop: ${stop})`);
-  return { text, usage, stop, sources: [...sources].map(([url, title]) => ({ title, url })) };
+  return { text, usage, stop, hidden, sources: [...sources].map(([url, title]) => ({ title, url })) };
 }
 
 // Mic answers: OpenAI transcription (same model as the Journal), with keyword hints from the shared
@@ -308,7 +311,11 @@ async function stepNote(db: any, model: string, body: any) {
   const added = [{ role: "user", content: answersMessage(body.answers) }];
   const r = await callClaude(model, spec.spec_text, [...body.exchange, ...added]);
   added.push({ role: "assistant", content: r.text });
-  const common = { ...readNoteReply(r.text), spec_version: spec.version, model, usage: r.usage,
+  const read = readNoteReply(r.text);
+  // Lengths only, never content: shows where output tokens go when the note is short but output is high.
+  console.log(`note step: out ${r.usage.output_tokens} tokens, stop ${r.stop}, reply ${r.text.length} chars, ` +
+    `note ${read.note.length} chars, before NOTE line ${r.text.length - read.text.length} chars, hidden blocks ${JSON.stringify(r.hidden)}`);
+  const common = { ...read, spec_version: spec.version, model, usage: r.usage,
     cost_usd: cost(model, r.usage), truncated: r.stop === "max_tokens" };
   return { full: { ...common, exchange: [...body.exchange, ...added] }, parked: { ...common, added } };
 }
