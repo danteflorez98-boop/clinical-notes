@@ -136,7 +136,7 @@
   const $ = (id) => document.getElementById(id);
 
   // ---- Updates: a Home Screen app can sit on an old copy for days, so check on open and on return ----
-  const PAGE_VERSION = "1.0"; // keep in step with version.txt
+  const PAGE_VERSION = "1.1"; // keep in step with version.txt
   async function checkVersion() {
     try {
       const v = (await (await fetch(`./version.txt?t=${Date.now()}`, { cache: "no-store" })).text()).trim();
@@ -146,6 +146,22 @@
   $("update").addEventListener("click", () => location.reload());
   document.addEventListener("visibilitychange", () => { if (!document.hidden) checkVersion(); });
   checkVersion();
+
+  // ---- Costs in AUD: the day's USD->AUD rate from Frankfurter (free, no key), kept on the phone for the day ----
+  // Costs are still stored in USD (that's what the API bills); only the display converts. No rate yet -> show US$.
+  const RATE_KEY = "clinical_notes_aud_rate";
+  let audRate = (() => { try { return JSON.parse(localStorage.getItem(RATE_KEY) || "null"); } catch { return null; } })();
+  async function refreshRate() {
+    const today = new Date().toLocaleDateString("en-CA", { timeZone: "Australia/Sydney" });
+    if (audRate?.checked === today) return;
+    try {
+      const r = await (await fetch("https://api.frankfurter.dev/v1/latest?from=USD&to=AUD")).json();
+      const rate = Number(r?.rates?.AUD);
+      if (rate > 0) { audRate = { rate, checked: today }; localStorage.setItem(RATE_KEY, JSON.stringify(audRate)); }
+    } catch {}
+  }
+  const money = (usd) => audRate?.rate ? `$${(Number(usd) * audRate.rate).toFixed(2)}` : `US$${usd}`;
+  refreshRate();
 
   // ---- The open run, kept on this phone until it's closed (so an iOS reload doesn't lose it) ----
   const RUN_KEY = "clinical_notes_run";
@@ -386,7 +402,7 @@
     const u = data.usage ?? {};
     run.metas.push(`${step}: ${data.model} · spec v${data.spec_version} · ${secs}s · ` +
       `in ${u.input_tokens ?? 0} / cache read ${u.cache_read_input_tokens ?? 0} / cache write ${u.cache_creation_input_tokens ?? 0} / out ${u.output_tokens ?? 0}` +
-      (u.web_search_requests ? ` / searches ${u.web_search_requests}` : "") + ` · US$${data.cost_usd}` +
+      (u.web_search_requests ? ` / searches ${u.web_search_requests}` : "") + ` · ${money(data.cost_usd)}` +
       (data.truncated ? " · CUT OFF at the token limit" : "") + (data.tagged ? "" : " · reply wasn't tagged as expected"));
   }
 
