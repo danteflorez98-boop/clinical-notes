@@ -1,6 +1,9 @@
 // clinical_notes — the Clinical Notes Edge Function.
 // Logic lives in README.md ("Logic"). Code follows it; if they disagree, the README wins.
 //
+// v0.9.2 (5 Dec 2026): note step on Opus runs at effort "low" (thinking can't be switched off on Opus 5.5; effort is
+//   the only dial, default medium). Trial on real notes; questions and reviews stay at the default. If the API
+//   ever rejects the effort setting, the call is retried once without it, so a note never fails over this.
 // v0.9.1 (4 Dec 2026): output cap 8,000 -> 24,000 tokens after a note was cut off; the note step logs where its
 //   output went (lengths and block types only).
 // v0.9 (2 Dec 2026): reliable review — the phone drops off and collects two review jobs (session, then models) and
@@ -41,6 +44,8 @@ import { createClient } from "npm:@supabase/supabase-js@2";
 const MODELS: Record<string, string> = { opus: "claude-opus-5-5", sonnet: "claude-sonnet-5-5" };
 const DEFAULT_MODEL = "opus";
 const MAX_TOKENS = 24000;
+// Reasoning dial (README: "Reasoning"). Only the note step on Opus sets one; everything else uses the model default.
+const NOTE_EFFORT: Record<string, string> = { "claude-opus-5-5": "low" };
 // Web search: not used at present (evidence checks moved out of the close flow, 2 Dec).
 const SEARCH_TOOL = { type: "web_search_20250305", name: "web_search", max_uses: 5 };
 const MAX_CONTINUES = 3;
@@ -120,7 +125,7 @@ function firstUserMessage(transcript: string, dictation?: string) {
 
 // One API call, continuing paused turns. Returns all text joined, usage summed, sources cited, last stop reason.
 // The first message (the transcript) carries a cache breakpoint, so step 2 reads spec + transcript from cache.
-async function callClaude(model: string, spec: string, messages: any[], tools?: any[]) {
+async function callClaude(model: string, spec: string, messages: any[], tools?: any[], effort?: string) {
   const key = Deno.env.get("CLINICAL_NOTES_ANTHROPIC_KEY");
   if (!key) throw new Error("No CLINICAL_NOTES_ANTHROPIC_KEY");
   const convo = messages.map((m, i) =>
@@ -131,7 +136,7 @@ async function callClaude(model: string, spec: string, messages: any[], tools?: 
   const sources = new Map<string, string>();
   let stop = "";
   for (let i = 0; i <= MAX_CONTINUES; i++) {
-    const res = await fetch("https://api.anthropic.com/v1/messages", {
+    const send = () => fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
       body: JSON.stringify({
@@ -143,9 +148,17 @@ async function callClaude(model: string, spec: string, messages: any[], tools?: 
         ],
         messages: convo,
         ...(tools ? { tools } : {}),
+        ...(effort ? { output_config: { effort } } : {}),
       }),
     });
-    const data = await res.json().catch(() => null);
+    let res = await send();
+    let data = await res.json().catch(() => null);
+    if (!res.ok && effort && res.status === 400 && /effort|output_config/i.test(data?.error?.message ?? "")) {
+      console.log(`effort "${effort}" rejected; retrying at the model default`);
+      effort = undefined;
+      res = await send();
+      data = await res.json().catch(() => null);
+    }
     if (!res.ok) throw new Error(data?.error?.message ?? `Anthropic HTTP ${res.status}`);
     const u = data.usage ?? {};
     usage.input_tokens += u.input_tokens ?? 0;
@@ -164,7 +177,7 @@ async function callClaude(model: string, spec: string, messages: any[], tools?: 
   }
   const text = texts.join("").trim();
   if (!text) throw new Error(`Empty reply (stop: ${stop})`);
-  return { text, usage, stop, hidden, sources: [...sources].map(([url, title]) => ({ title, url })) };
+  return { text, usage, stop, hidden, effort: effort ?? "default", sources: [...sources].map(([url, title]) => ({ title, url })) };
 }
 
 // Mic answers: OpenAI transcription (same model as the Journal), with keyword hints from the shared
@@ -309,11 +322,11 @@ async function stepQuestions(db: any, model: string, body: any) {
 async function stepNote(db: any, model: string, body: any) {
   const spec = await latestSpec(db);
   const added = [{ role: "user", content: answersMessage(body.answers) }];
-  const r = await callClaude(model, spec.spec_text, [...body.exchange, ...added]);
+  const r = await callClaude(model, spec.spec_text, [...body.exchange, ...added], undefined, NOTE_EFFORT[model]);
   added.push({ role: "assistant", content: r.text });
   const read = readNoteReply(r.text);
   // Lengths only, never content: shows where output tokens go when the note is short but output is high.
-  console.log(`note step: out ${r.usage.output_tokens} tokens, stop ${r.stop}, reply ${r.text.length} chars, ` +
+  console.log(`note step: effort ${r.effort}, out ${r.usage.output_tokens} tokens, stop ${r.stop}, reply ${r.text.length} chars, ` +
     `note ${read.note.length} chars, before NOTE line ${r.text.length - read.text.length} chars, hidden blocks ${JSON.stringify(r.hidden)}`);
   const common = { ...read, spec_version: spec.version, model, usage: r.usage,
     cost_usd: cost(model, r.usage), truncated: r.stop === "max_tokens" };
