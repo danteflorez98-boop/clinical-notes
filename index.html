@@ -33,6 +33,7 @@
   .rendered { white-space: normal; }
   .rendered p { margin: 0 0 10px; }
   .rendered p:last-child { margin-bottom: 0; }
+  .rendered ul, .rendered ol { margin: 0 0 10px; padding-left: 22px; }
   .answer { margin-top:8px; }
   .meta { font-size:13px; color:var(--muted); margin-top:16px; white-space: pre-wrap; }
   .err { color:#a33; margin-top:12px; white-space: pre-wrap; }
@@ -136,7 +137,7 @@
   const $ = (id) => document.getElementById(id);
 
   // ---- Updates: a Home Screen app can sit on an old copy for days, so check on open and on return ----
-  const PAGE_VERSION = "1.1"; // keep in step with version.txt
+  const PAGE_VERSION = "1.2"; // keep in step with version.txt
   async function checkVersion() {
     try {
       const v = (await (await fetch(`./version.txt?t=${Date.now()}`, { cache: "no-store" })).text()).trim();
@@ -180,6 +181,31 @@
       .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
   }
   const toHtml = (md) => md.split(/\n\s*\n/).map((p) => `<p>${inline(p.trim()).replace(/\n/g, "<br>")}</p>`).join("");
+  // The note (display and copy): as above, plus real lists, so Cliniko gets bullets and "1." numbering instead of
+  // literal "- " and "1)" text. Consecutive list lines (blank lines between them allowed) make one list; any other
+  // line ends it. Question sections keep toHtml, so their numbering stays exactly as written.
+  function noteHtml(md) {
+    const out = []; let list = null, items = [], para = [];
+    const flushPara = () => { if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`); para = []; };
+    const flushList = () => {
+      if (list) out.push(`<${list.tag}${list.start > 1 ? ` start="${list.start}"` : ""}>${items.map((i) => `<li>${inline(i)}</li>`).join("")}</${list.tag}>`);
+      list = null; items = [];
+    };
+    for (const raw of md.split("\n")) {
+      const line = raw.trim();
+      if (!line) { flushPara(); continue; }
+      const b = line.match(/^[-•]\s+(.*)$/), n = line.match(/^(\d+)[.)]\s+(.*)$/);
+      const tag = b ? "ul" : n ? "ol" : null;
+      if (tag) {
+        flushPara();
+        if (list && list.tag !== tag) flushList();
+        if (!list) list = { tag, start: n ? Number(n[1]) : 1 };
+        items.push(b ? b[1] : n[2]);
+      } else { flushList(); para.push(line); }
+    }
+    flushPara(); flushList();
+    return out.join("");
+  }
   const toPlain = (md) => md.replace(/\*\*(.+?)\*\*/g, "$1");
 
   // ---- Rendering ----
@@ -213,7 +239,7 @@
     }
 
     if (run.view === "note" && run.result) {
-      $("note").innerHTML = toHtml(run.result.note || "");
+      $("note").innerHTML = noteHtml(run.result.note || "");
       $("suggestionsWrap").hidden = !run.result.suggestions;
       $("suggestions").innerHTML = toHtml((run.result.suggestions || "").replace(/^\*\*Claude['’]s suggestions\*\*[^\n]*\n*/i, ""));
       const src = run.result.sources || [];
@@ -424,7 +450,7 @@
     const md = run.result?.note || "";
     try {
       await navigator.clipboard.write([new ClipboardItem({
-        "text/html": new Blob([toHtml(md)], { type: "text/html" }),
+        "text/html": new Blob([noteHtml(md)], { type: "text/html" }),
         "text/plain": new Blob([toPlain(md)], { type: "text/plain" }),
       })]);
     } catch {
